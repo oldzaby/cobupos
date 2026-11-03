@@ -1094,11 +1094,60 @@ let state=norm(lsGet(LS+'-state',null));
 let sales=lsGet(LS+'-sales',[]);
 let days=lsGet(LS+'-days',[]);
 let shifts=lsGet(LS+'-shifts',[]);
-const ui={view:'tables',table:null,cat:null,sheet:null,pay:{method:'cash',received:''},split:{count:2,methods:[],received:[]},disc:{type:'pct',v:''},counted:'',sync:'local'};
+function validDayKey(day){
+  return typeof day==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(day)&&dayOf(new Date(day+'T12:00:00'))===day;
+}
+function inferBusinessDay(){
+  if(state.shift)return validDayKey(state.shift.day)?state.shift.day:dayOf(state.shift.start);
+  const closed=new Set(days.map(d=>d.day));
+  const pendingSales=sales.filter(s=>!closed.has(validDayKey(s.day)?s.day:dayOf(s.t))).map(s=>validDayKey(s.day)?s.day:dayOf(s.t));
+  const pendingShifts=shifts.filter(s=>!closed.has(s.day)).map(s=>s.day).filter(validDayKey);
+  const candidates=pendingSales.concat(pendingShifts).sort();
+  return candidates.length?candidates[0]:dayOf(Date.now());
+}
+function migrateBusinessDay(){
+  if(validDayKey(state.businessDay))return false;
+  state.businessDay=inferBusinessDay();
+  return true;
+}
+function businessDay(){return validDayKey(state.businessDay)?state.businessDay:inferBusinessDay()}
+if(migrateBusinessDay())lsSet(LS+'-state',state);
+function nextDay(day){
+  const p=day.split('-').map(Number),d=new Date(p[0],p[1]-1,p[2]+1);
+  return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate());
+}
+function saleDay(s){return validDayKey(s.day)?s.day:dayOf(s.t)}
+function businessDayNeedsClose(now){
+  const d=new Date(now==null?Date.now():now),today=dayOf(d.getTime()),active=businessDay();
+  return d.getHours()>=7&&active<today&&!days.some(x=>x.day===active);
+}
+function businessDaySalesBlocked(){
+  const active=businessDay();
+  return days.some(x=>x.day===active)||businessDayNeedsClose();
+}
+function businessDayDeadline(){
+  const d=new Date();d.setHours(7,0,0,0);return d.getTime();
+}
+function canCompleteOrder(order){
+  return !businessDaySalesBlocked()||ui.dayClosing&&businessDayNeedsClose()&&!!(order&&Number(order.opened)<businessDayDeadline());
+}
+function saleBlockMessage(order){
+  if(businessDaySalesBlocked()&&!ui.dayClosing)return 'Vendas bloqueadas até fechar o dia de faturação.';
+  if(!canCompleteOrder(order))return 'Este pedido foi iniciado depois do bloqueio. Fecha o dia antes de o registar.';
+  return '';
+}
+function reconcileClosedBusinessDay(){
+  const active=businessDay();
+  if(!state.shift&&days.some(d=>d.day===active)){
+    state.businessDay=nextDay(active);save();
+  }
+}
+const ui={view:'tables',table:null,cat:null,sheet:null,dayPromptDismissed:null,dayClosing:false,reopenDay:null,pay:{method:'cash',received:''},split:{count:2,methods:[],received:[]},disc:{type:'pct',v:''},counted:'',sync:'local'};
 ui.user=null;ui.ready=false;ui.login=freshLogin();
 ui.storageStatus='';ui.printDoc=null;
 let db=null,dl=STANDALONE?{save:saveFileLocal}:null,rev=0,dirty=false,saving=false,saveTimer=null;
 let documentFolder=null;
+let remoteSalesReady=false,remoteDaysReady=false;
 const lan={
   available:false,host:false,active:false,paired:false,code:'',addresses:[],port:18789,devices:0,
   token:lsGet(LS+'-lan-token',''),deviceName:lsGet(LS+'-lan-name',''),
@@ -1166,10 +1215,12 @@ function lanApplySnapshot(snapshot,revision,baseline){
   sales=snapshot.sales.slice(0,3000);
   shifts=snapshot.shifts.slice(0,400);
   days=snapshot.days.slice(0,400);
+  const migrated=migrateBusinessDay();
   if(snapshot.stk)stk=normStk(clone(snapshot.stk));
   if(Array.isArray(snapshot.smovs))smovs=snapshot.smovs.slice(0,500);
   lsSet(LS+'-state',state);persistLists();lsSet(SLS,stk);lsSet(SLS+'-movs',smovs);
   lanPersistBase(baseline||snapshot,revision);
+  if(migrated)save();
   if(ui.ready)render();
   stSubSales();stRender();
 }
@@ -1388,9 +1439,11 @@ function cloudApplySnapshot(snapshot){
     throw new Error('A base de dados cloud contém um estado incompleto.');
   state=norm(clone(snapshot.state));
   sales=snapshot.sales.slice(0,3000);shifts=snapshot.shifts.slice(0,400);days=snapshot.days.slice(0,400);
+  const migrated=migrateBusinessDay();
   if(snapshot.stk)stk=normStk(clone(snapshot.stk));
   if(Array.isArray(snapshot.smovs))smovs=snapshot.smovs.slice(0,500);
   lsSet(LS+'-state',state);persistLists();lsSet(SLS,stk);lsSet(SLS+'-movs',smovs);
+  if(migrated)save();
   if(ui.ready)render();
   stSubSales();stRender();
 }
@@ -1725,6 +1778,7 @@ function lanReleaseCurrentTable(){
   if(lan.active&&ui.table)lanLock(ui.table,'release').catch(()=>{});
 }
 async function lanOpenTable(table){
+  if(businessDaySalesBlocked()&&!hasOrder(table)){toast('Vendas bloqueadas até fechar o dia de faturação.');return}
   try{
     const acquired=await lanLock(table,'acquire');
     if(!acquired){const lock=lan.locks[table];toast('Mesa em edição por '+(lock&&lock.deviceName||'outro aparelho'));return}
@@ -1906,16 +1960,21 @@ async function attach(){
     if(!db){markReady();return}
     setSync('loading');qRetry();
     db.collection('days').orderBy('t','desc').limit(200).onSnapshot(q=>{
-      days=mergePend(q.docs.map(d=>clone(d.data())),'days');persistLists();if(ui.view==='cash'&&!ui.sheet)render();
+      days=mergePend(q.docs.map(d=>clone(d.data())),'days');persistLists();remoteDaysReady=true;
+      if(remoteSalesReady&&!validDayKey(state.businessDay)&&migrateBusinessDay())save();
+      if(ui.view==='cash'&&!ui.sheet)render();
     },()=>setSync('error'));
     db.doc('pos/state').onSnapshot(s=>{
       if(dirty||saving)return;
       if(s.exists){state=norm(clone(s.data()));lsSet(LS+'-state',state)}
+      if(remoteSalesReady&&remoteDaysReady&&!validDayKey(state.businessDay)&&migrateBusinessDay())save();
       if(ui.ready)render();else markReady();
       setSync('cloud');
     },()=>setSync('error'));
     db.collection('sales').orderBy('t','desc').limit(800).onSnapshot(q=>{
-      sales=mergePend(q.docs.map(d=>clone(d.data())),'sales');persistLists();if(ui.view==='cash'&&!ui.sheet)render();
+      sales=mergePend(q.docs.map(d=>clone(d.data())),'sales');persistLists();remoteSalesReady=true;
+      if(remoteDaysReady&&!validDayKey(state.businessDay)&&migrateBusinessDay())save();
+      if(ui.view==='cash'&&!ui.sheet)render();
     },()=>setSync('error'));
     db.collection('shifts').orderBy('t','desc').limit(200).onSnapshot(q=>{
       shifts=mergePend(q.docs.map(d=>clone(d.data())),'shifts');persistLists();if(ui.view==='cash'&&!ui.sheet)render();
@@ -1978,12 +2037,12 @@ async function hashPin(pin,salt){
 const newSalt=()=>Math.random().toString(36).slice(2,10);
 function markReady(){if(!ui.ready){ui.ready=true;render()}}
 function bump(){clearTimeout(idleT);if(ui.user)idleT=setTimeout(lock,5*60*1000)}
-function lock(){ui.user=null;ssSet(null);ui.view='tables';ui.table=null;ui.login=freshLogin();clearTimeout(idleT);closeSheet();render()}
+function lock(){ui.user=null;ui.dayClosing=false;ssSet(null);ui.view='tables';ui.table=null;ui.login=freshLogin();clearTimeout(idleT);closeSheet();render()}
 function enter(u){
   if(!state.company.setupComplete&&u.role!=='dono'){
     ui.user=null;ssSet(null);ui.login=freshLogin();ui.login.err='O proprietário tem de configurar a empresa primeiro.';renderLogin();toast(ui.login.err);return;
   }
-  ui.user=u;ssSet(u.id);ui.view=u.role==='dono'&&!state.company.setupComplete?'companySetup':'tables';ui.table=null;ui.login=freshLogin();bump();render();window.scrollTo(0,0);
+  ui.user=u;ui.dayClosing=false;ssSet(u.id);ui.view=u.role==='dono'&&!state.company.setupComplete?'companySetup':'tables';ui.table=null;ui.login=freshLogin();bump();render();window.scrollTo(0,0);
   if(ui.view==='companySetup')toast('Configura a empresa para começar');
   else toast('Olá, '+u.name);
 }
@@ -2214,7 +2273,7 @@ function hbars(rows){
   return '<div class="hb">'+rows.map(r=>`<div class="hbr"><span class="hl">${esc(r.label)}</span><span class="tr"><i${r.k!=null?' class="kc k'+r.k+'"':''} style="width:${r.value>0?Math.max(2,r.value/max*100):0}%"></i></span><span class="hv">${esc(r.right)}</span></div>`).join('')+'</div>';
 }
 function monthData(key){
-  const today=dayOf(Date.now());
+  const today=businessDay();
   const list=days.filter(d=>d.report&&d.day.slice(0,7)===key).map(d=>({day:d.day,r:d.report,live:false}));
   if(today.slice(0,7)===key&&!days.some(d=>d.day===today)){const r=dayReport(today);if(r.count)list.push({day:today,r:r,live:true})}
   list.sort((a,b)=>a.day<b.day?-1:a.day>b.day?1:0);
@@ -2229,7 +2288,7 @@ function monthData(key){
   return m;
 }
 function vReport(){
-  if(!ui.month)ui.month=dayOf(Date.now()).slice(0,7);
+  if(!ui.month)ui.month=businessDay().slice(0,7);
   const ym=ui.month.split('-').map(Number),Y=ym[0],M=ym[1],md=monthData(ui.month);
   let h=`<div class="view"><div class="row"><h2 class="grow" style="min-width:max-content">Relatórios</h2><div class="mnav"><button class="btn sm" data-a="mprev" aria-label="Mês anterior">‹</button><b>${MESES[M-1]} ${Y}</b><button class="btn sm" data-a="mnext" aria-label="Mês seguinte">›</button></div></div>`;
   if(!md.list.length)return h+`<div class="card"><h3>Sem dados em ${MESES[M-1].toLowerCase()}</h3><p class="sub" style="margin:0">Os relatórios usam os dias fechados no Caixa, mais o dia de hoje. Fecha o dia para ele entrar aqui.</p></div></div>`;
@@ -2281,7 +2340,7 @@ function repOf(day){const d=days.find(x=>x.day===day&&x.report);if(d)return d.re
 function pctTxt(a,b){if(!(b>0))return '';const p=(a-b)/b*100;return (p>=0?'+':'−')+nfd(Math.abs(Math.round(p*10)/10))+'%'}
 function monthCmp(key,md){
   const ym=key.split('-').map(Number),pk=new Date(ym[0],ym[1]-2,1),pkey=pk.getFullYear()+'-'+pad(pk.getMonth()+1);
-  const today=dayOf(Date.now()),cur=today.slice(0,7)===key,lim=cur?+today.slice(8):99;
+  const today=businessDay(),cur=today.slice(0,7)===key,lim=cur?+today.slice(8):99;
   const pd=monthData(pkey),pt=pd.list.filter(x=>+x.day.slice(8)<=lim).reduce((a,x)=>a+x.r.total,0);
   const ct=md.list.filter(x=>+x.day.slice(8)<=lim).reduce((a,x)=>a+x.r.total,0);
   const t=pctTxt(ct,pt);return t?t+(cur?' vs mesmo período do mês anterior':' vs mês anterior'):'';
@@ -2397,19 +2456,20 @@ function paintChips(){
 function vTables(){
   const open=openTables();
   const total=open.reduce((a,k)=>a+calc(state.orders[k]).total,0);
-  const today=dayOf(Date.now());
-  const vendas=sales.filter(s=>dayOf(s.t)===today);
+  const today=businessDay(),rolloverBlocked=businessDaySalesBlocked();
+  const vendas=sales.filter(s=>saleDay(s)===today);
   const vtot=vendas.reduce((a,s)=>a+s.total,0);
   let h='<div class="view">';
+  if(rolloverBlocked)h+=`<div class="banner"><span><b>Vendas bloqueadas.</b> O dia de faturação de ${dmy(today+'T12:00:00')} continua aberto. Fecha-o antes de iniciar novas vendas.</span><button class="btn sm dark" data-a="businessDayClose">Fechar dia anterior</button></div>`;
   if(!state.shift)h+=`<div class="banner"><span><b>O turno está fechado.</b> Abre o turno no Caixa para registar pagamentos.</span>${canGo('cash')?'<button class="btn sm dark" data-a="go" data-v="cash">Abrir turno</button>':''}</div>`;
-  h+=`<div class="row"><h2 class="grow">Mesas</h2><div class="stats"><div><small>Mesas abertas</small><b>${open.length}</b></div><div><small>Em aberto</small><b>${kz(total)}</b></div><div><small>Vendido hoje</small><b>${kz(vtot)}</b></div></div></div>`;
+  h+=`<div class="row"><h2 class="grow">Mesas</h2><div class="stats"><div><small>Mesas abertas</small><b>${open.length}</b></div><div><small>Em aberto</small><b>${kz(total)}</b></div><div><small>Vendido no dia</small><b>${kz(vtot)}</b></div></div></div>`;
   const hh=activeHH();
   if(hh)h+=`<div class="hhbar"><b>Happy hour ativa</b><span>${esc(hh.name||'Happy hour')} · −${fmtPct(hh.pct)}% ${hh.cats&&hh.cats.length?'em '+hh.cats.map(esc).join(', '):'em todo o menu'} · até ${esc(hh.end)}</span></div>`;
   h+='<div class="tgrid">';
   state.room.forEach(r=>{
     const t=r.id,o=state.orders[t],has=o&&o.lines.length,nm=/^Mesa (\d+)$/i.exec(r.name||''),big=nm?nm[1]:null;
     const tableLock=lan.locks[t],locked=tableLock&&tableLock.deviceId!==DEVICE_ID;
-    h+=`<button class="tbl ${has?'occ':''}${has&&mins(o.opened)>=45?' late':''}" data-a="openTable" data-t="${esc(t)}" ${locked?'disabled':''} aria-label="${esc(tlabel(t))}${has?', aberta':', livre'}${locked?', em edição por '+esc(tableLock.deviceName):''}">
+    h+=`<button class="tbl ${has?'occ':''}${has&&mins(o.opened)>=45?' late':''}" data-a="openTable" data-t="${esc(t)}" ${locked||rolloverBlocked&&!has?'disabled':''} aria-label="${esc(tlabel(t))}${has?', aberta':', livre'}${locked?', em edição por '+esc(tableLock.deviceName):rolloverBlocked&&!has?', bloqueada até fechar o dia':''}">
       <span><span class="tn ${big?'':'w'}">${big?esc(big):esc(r.name||'Sem nome')}</span>${big?'<br><span class="tl">Mesa</span>':''}${Number(r.disc)>0?`<span class="dpill">−${fmtPct(r.disc)}%</span>`:''}</span>
       ${locked?`<span class="tm">${esc(tableLock.deviceName)} · a editar</span>`:has?`<span><span class="tt">${kz(calc(o).total)}</span><br><span class="tm">${mins(o.opened)} min · ${calc(o).count} itens</span></span>`:'<span class="tm">Livre</span>'}
     </button>`;
@@ -2423,7 +2483,9 @@ function vOrder(){
   const c=calc(o);
   const items=state.menu.filter(m=>m.on&&m.cat===ui.cat);
   const qtyOf=id=>o.lines.filter(x=>x.id===id).reduce((a,x)=>a+x.qty,0);
-  let h=`<div class="view"><div class="row"><button class="btn sm" data-a="go" data-v="tables">← Mesas</button><h2 class="grow">${esc(tlabel(t))}</h2></div><div class="order"><div style="display:flex;flex-direction:column;gap:14px;min-width:0">`;
+  let h='<div class="view">';
+  if(businessDaySalesBlocked())h+=`<div class="banner"><span><b>Vendas bloqueadas.</b> Fecha o dia de faturação de ${dmy(businessDay()+'T12:00:00')} antes de continuar.</span><button class="btn sm dark" data-a="businessDayClose">Fechar dia anterior</button></div>`;
+  h+=`<div class="row"><button class="btn sm" data-a="go" data-v="tables">← Mesas</button><h2 class="grow">${esc(tlabel(t))}</h2></div><div class="order"><div style="display:flex;flex-direction:column;gap:14px;min-width:0">`;
   h+='<div class="cats" role="group" aria-label="Categorias"><button class="combo-btn" data-a="combo">+ Criar combo</button>'+cats.map(k=>`<button class="${kc(k)}" data-a="cat" data-c="${esc(k)}" aria-pressed="${k===ui.cat}">${esc(k)}</button>`).join('')+'</div>';
   h+='<div class="pgrid">'+items.map(m=>{const q=qtyOf(m.id);return `<button class="prod ${kc(m.cat)}" data-a="add" data-id="${m.id}">${q?`<span class="badge" style="position:absolute;color:var(--accent-ink)">${q}</span>`:''}${m.image?`<img class="prod-photo" src="${esc(m.image)}" alt="" loading="lazy">`:''}<b>${esc(m.name)}</b><span>${kz(m.price)}</span></button>`}).join('')+'</div>';
   h+='</div>';
@@ -2443,17 +2505,19 @@ function sumShift(sid){
   return r;
 }
 function vCash(){
-  const sh=state.shift,today=dayOf(Date.now());
+  const sh=state.shift,today=businessDay();
   const closedToday=shifts.filter(c=>c.day===today);
-  const todaySales=sales.filter(s=>dayOf(s.t)===today);
-  let h='<div class="view"><div class="row"><h2 class="grow">Caixa</h2><button class="btn sm" data-a="csv">Exportar vendas (CSV)</button></div><div class="cards">';
+  const todaySales=sales.filter(s=>saleDay(s)===today);
+  let h='<div class="view"><div class="row"><h2 class="grow">Caixa</h2><button class="btn sm" data-a="csv">Exportar vendas (CSV)</button></div>';
+  if(businessDayNeedsClose())h+=`<div class="banner"><span><b>Novas vendas bloqueadas.</b> Fecha o dia de faturação de ${dmy(today+'T12:00:00')} para avançar.</span><button class="btn sm dark" data-a="businessDayClose">Fechar dia anterior</button></div>`;
+  h+='<div class="cards">';
   if(!sh){
     const next=closedToday.some(c=>c.n===1)?2:1;
     ui.turnoSel=ui.turnoSel||next;
     h+=`<div class="card"><h3>Abrir turno</h3><p class="sub" style="margin:0">Escolhe o turno e conta o dinheiro que fica na gaveta.</p>
     <div class="field"><label>Turno</label><div class="seg" id="seg-turno"><button data-a="turno" data-n="1" aria-pressed="${ui.turnoSel===1}">Turno 1</button><button data-a="turno" data-n="2" aria-pressed="${ui.turnoSel===2}">Turno 2</button></div></div>
     <div class="field"><label for="fundo">Fundo de caixa (Kz)</label><input class="in" id="fundo" data-i="fundo" inputmode="numeric" placeholder="0" value="${esc(ui.fundo||'')}"></div>
-    <button class="btn primary" data-a="openShift">Abrir turno</button></div>`;
+    <button class="btn primary" data-a="openShift" ${businessDaySalesBlocked()?'disabled':''}>Abrir turno</button></div>`;
   }else{
     const s=sumShift(sh.id),et=expTot(sh),exp=sh.fundo+s.cash-et,open=openTables();
     h+=`<div class="card"><h3>Turno ${sh.n} · aberto às ${hhmm(sh.start)}</h3><div class="kv">
@@ -2468,16 +2532,20 @@ function vCash(){
   }
   h+=dayCard(today);
   const dayTot=todaySales.reduce((a,x)=>a+x.total,0);
-  h+=`<div class="card"><h3>Hoje, ${dmy(Date.now())}</h3><div class="kv"><div><span>Vendas</span><b>${todaySales.length}</b></div><div class="big"><span>Total do dia</span><b>${kz(dayTot)}</b></div></div>
-  ${closedToday.length?'<div class="kv">'+closedToday.slice().reverse().map(c=>`<div><span>Turno ${c.n} fechado às ${hhmm(c.t)}</span><b>${kz(c.total)}</b></div><div class="row"><span class="sub">Diferença de caixa</span><b style="color:${c.diff===0?'var(--ok)':'var(--bad)'}">${c.diff>0?'+':c.diff<0?'−':''}${kz(Math.abs(c.diff))}</b><button class="btn sm" data-a="x_printShift" data-id="${esc(c.id)}">Imprimir fecho</button><button class="btn sm" data-a="x_saveShift" data-id="${esc(c.id)}">Guardar ficheiro</button></div>`).join('')+'</div>':'<p class="sub" style="margin:0">Ainda sem turnos fechados hoje.</p>'}</div>`;
+  h+=`<div class="card"><h3>Dia de faturação, ${dmy(today+'T12:00:00')}</h3><div class="kv"><div><span>Vendas</span><b>${todaySales.length}</b></div><div class="big"><span>Total do dia</span><b>${kz(dayTot)}</b></div></div>
+  ${closedToday.length?'<div class="kv">'+closedToday.slice().reverse().map(c=>`<div><span>Turno ${c.n} fechado às ${hhmm(c.t)}</span><b>${kz(c.total)}</b></div><div class="row"><span class="sub">Diferença de caixa</span><b style="color:${c.diff===0?'var(--ok)':'var(--bad)'}">${c.diff>0?'+':c.diff<0?'−':''}${kz(Math.abs(c.diff))}</b><button class="btn sm" data-a="x_printShift" data-id="${esc(c.id)}">Imprimir fecho</button><button class="btn sm" data-a="x_saveShift" data-id="${esc(c.id)}">Guardar ficheiro</button></div>`).join('')+'</div>':'<p class="sub" style="margin:0">Ainda sem turnos fechados neste dia.</p>'}</div>`;
   h+='</div>';
   if(days.length){
     const sg=n=>(n>0?'+':n<0?'−':'')+kz(Math.abs(n));
-    h+='<h3>Dias fechados</h3><div class="tablewrap"><table><thead><tr><th>Data</th><th>Vendas</th><th class="r">Dif. de caixa</th><th class="r">Total</th><th>Documento</th></tr></thead><tbody>'+days.slice(0,14).map(d=>`<tr><td class="num">${dmy(d.t)}</td><td>${d.count}</td><td class="r num" style="color:${d.diff===0?'var(--ok)':'var(--bad)'}">${sg(d.diff)}</td><td class="r num">${kz(d.total)}</td><td><button class="btn sm" data-a="x_printDay" data-day="${esc(d.day)}">Imprimir</button><button class="btn sm" data-a="x_saveDay" data-day="${esc(d.day)}">Guardar</button></td></tr>`).join('')+'</tbody></table></div>';
+    const latestClosed=days.reduce((latest,d)=>d.day>latest?d.day:latest,'');
+    h+='<h3>Dias fechados</h3><div class="tablewrap"><table><thead><tr><th>Data</th><th>Vendas</th><th class="r">Dif. de caixa</th><th class="r">Total</th><th>Documento</th></tr></thead><tbody>'+days.slice(0,14).map(d=>{
+      const canReopen=d.day===latestClosed&&businessDay()===nextDay(d.day)&&new Date().getHours()<7&&!state.shift&&!openTables().length&&!sales.some(s=>saleDay(s)===businessDay());
+      return `<tr><td class="num">${dmy(d.day+'T12:00:00')}</td><td>${d.count}</td><td class="r num" style="color:${d.diff===0?'var(--ok)':'var(--bad)'}">${sg(d.diff)}</td><td class="r num">${kz(d.total)}</td><td><button class="btn sm" data-a="x_printDay" data-day="${esc(d.day)}">Imprimir</button><button class="btn sm" data-a="x_saveDay" data-day="${esc(d.day)}">Guardar</button>${canReopen?`<button class="btn sm" data-a="reopenDay" data-day="${esc(d.day)}">Reabrir</button>`:''}</td></tr>`;
+    }).join('')+'</tbody></table></div>';
   }
   h+='<h3>Últimas vendas</h3>';
   if(!sales.length)h+='<p class="sub" style="margin:0">Ainda não há vendas registadas.</p>';
-  else h+='<div class="tablewrap"><table><thead><tr><th>Hora</th><th>Local</th><th>Pagamento</th><th>Turno</th><th>Atendido por</th><th class="r">Total</th><th>Recibo</th></tr></thead><tbody>'+sales.slice(0,25).map(s=>`<tr><td class="num">${dayOf(s.t)===today?'':dmy(s.t)+' '}${hhmm(s.t)}</td><td>${esc(s.label)}</td><td>${esc(salePaymentLabel(s))}</td><td>${s.shiftN}</td><td>${esc(s.by||'')}</td><td class="r num">${kz(s.total)}</td><td><button class="btn sm" data-a="x_printReceipt" data-id="${esc(s.id)}">Imprimir</button><button class="btn sm" data-a="x_saveReceipt" data-id="${esc(s.id)}">Guardar</button></td></tr>`).join('')+'</tbody></table></div>';
+  else h+='<div class="tablewrap"><table><thead><tr><th>Hora</th><th>Local</th><th>Pagamento</th><th>Turno</th><th>Atendido por</th><th class="r">Total</th><th>Recibo</th></tr></thead><tbody>'+sales.slice(0,25).map(s=>`<tr><td class="num">${saleDay(s)===today?'':dmy(saleDay(s)+'T12:00:00')+' '}${hhmm(s.t)}</td><td>${esc(s.label)}</td><td>${esc(salePaymentLabel(s))}</td><td>${s.shiftN}</td><td>${esc(s.by||'')}</td><td class="r num">${kz(s.total)}</td><td><button class="btn sm" data-a="x_printReceipt" data-id="${esc(s.id)}">Imprimir</button><button class="btn sm" data-a="x_saveReceipt" data-id="${esc(s.id)}">Guardar</button></td></tr>`).join('')+'</tbody></table></div>';
   return h+'</div>';
 }
 function vMenu(){
@@ -2584,6 +2652,7 @@ function render(){
   applySkin(ui.user&&ui.user.skin);
   if(!ui.user){renderLogin();return}
   if(!state.company.setupComplete&&ui.user.role==='dono')ui.view='companySetup';
+  if(ui.view!=='companySetup')reconcileClosedBusinessDay();
   document.querySelector('.nav').hidden=ui.view==='companySetup';$('.chips').hidden=ui.view==='companySetup';
   const cu=$('#chip-user');cu.textContent=ui.user.name+' · Bloquear';
   ['tables','cash','report','stock','menu','team'].forEach(k=>{$('#nav-'+k).hidden=!canGo(k)});
@@ -2597,11 +2666,23 @@ function render(){
   bkBanner(v);
   paintChips();
   if(v==='cash')updateCounted();
+  if(v!=='companySetup')ensureBusinessDayPrompt();
 }
 
 /* ---------- folhas ---------- */
 function openSheet(html){$('#sheet').innerHTML='<div class="scrim" data-a="closeSheet"></div><div class="sheet" role="dialog" aria-modal="true">'+html+'</div>';ui.sheet=true;const f=$('#sheet .in');if(f&&f.id==='recv')f.focus()}
 function closeSheet(){$('#sheet').innerHTML='';ui.sheet=null}
+function ensureBusinessDayPrompt(){
+  if(!ui.user||ui.sheet||!businessDayNeedsClose())return;
+  const active=businessDay(),today=dayOf(Date.now()),key=active+':'+today;
+  if(ui.dayPromptDismissed===key)return;
+  const open=openTables().length;
+  const detail=state.shift?'Fecha o turno '+state.shift.n+' e resolve os pedidos em aberto antes de fechar o dia.':
+    open?'Resolve ou anula os '+open+' pedido(s) em aberto antes de fechar o dia.':
+    'Ao fechar, a data de faturação passa para '+dmy(nextDay(active)+'T12:00:00')+'.';
+  const allowed=canGo('cash');
+  openSheet(`<h3>O dia de faturação continua aberto</h3><p class="sub">O dia ${dmy(active+'T12:00:00')} ainda não foi fechado. Queres fechá-lo antes de iniciar as vendas de ${dmy(today+'T12:00:00')}?</p><div class="note">${esc(detail)} Se escolheres “Agora não”, as novas vendas ficam bloqueadas até ao fecho.${allowed?'':' Pede ao dono ou gerente para fechar o dia.'}</div><div class="acts"><button class="btn" data-a="dayPromptLater">${allowed?'Agora não':'Entendido'}</button>${allowed?'<button class="btn dark" data-a="businessDayClose">Fechar dia anterior</button>':''}</div>`);
+}
 function toast(m){const t=$('#toast');t.textContent=m;t.hidden=false;clearTimeout(toast.t);toast.t=setTimeout(()=>{t.hidden=true},2200)}
 function kitchenText(t,o){
   const lines=o.lines.filter(l=>l.qty>l.sent);
@@ -2673,7 +2754,7 @@ function updateSplitUI(){
 }
 function receiptText(s){
   const W=34,line=(a,b)=>{a=String(a);b=String(b);return a.slice(0,Math.max(1,W-b.length-1)).padEnd(W-b.length)+b};
-  const c=state.company||{},o=[(c.name||"Costa's Burgers").toLocaleUpperCase('pt-PT'),c.nif?'NIF: '+c.nif:'',c.address||'',c.phone||'',c.email||'','Consulta de Mesa',dmy(s.t)+'  '+hhmm(s.t)+'  '+s.label,'Turno '+s.shiftN,'-'.repeat(W)].filter(Boolean);
+  const c=state.company||{},o=[(c.name||"Costa's Burgers").toLocaleUpperCase('pt-PT'),c.nif?'NIF: '+c.nif:'',c.address||'',c.phone||'',c.email||'','Consulta de Mesa',dmy(saleDay(s)+'T12:00:00')+'  '+hhmm(s.t)+'  '+s.label,'Turno '+s.shiftN,'-'.repeat(W)].filter(Boolean);
   s.lines.forEach(l=>{o.push(line(l.qty+'x '+l.name,nf(l.qty*l.price)));if(l.items)l.items.forEach(i=>o.push(line('  '+i.qty+'x '+i.name,'')))});
   o.push('-'.repeat(W),line('Subtotal',nf(s.sub)));
   if(s.disc>0)o.push(line('Desconto'+(s.dwhy?' ('+s.dwhy+')':''),'-'+nf(s.disc)));
@@ -2759,7 +2840,7 @@ function companyDisclaimer(isReceipt){
 function receiptPrintBody(s){
   const payments=salePayments(s),rows=s.lines.map(l=>`<tr><td>${esc(l.name)}${l.items?`<small style="display:block;color:#555">${l.items.map(i=>`${i.qty}× ${esc(i.name)}`).join(' + ')}</small>`:''}</td><td class="print-number">${nf(l.qty)}</td><td class="print-number">${kz(l.price)}</td><td class="print-number">${kz(l.qty*l.price)}</td></tr>`).join('');
   const paymentRows=payments.map((p,i)=>`<div><span>${payments.length>1?'Pessoa '+(i+1)+' · ':''}${esc(METHODS[p.method]||'Pagamento')} (${kz(p.amount)})</span>${p.method==='cash'?`<span>Recebido: ${kz(p.received||p.amount)} · Troco: ${kz(p.change||0)}</span>`:''}</div>`).join('');
-  return `<div class="print-meta"><div><b>Consulta de Mesa</b></div><div><b>Data:</b> ${esc(dmy(s.t))} ${esc(hhmm(s.t))}</div><div><b>Local:</b> ${esc(s.label)}</div><div><b>Turno:</b> ${esc(s.shiftN)}</div><div><b>Atendido por:</b> ${esc(s.by||'—')}</div></div>
+  return `<div class="print-meta"><div><b>Consulta de Mesa</b></div><div><b>Data:</b> ${esc(dmy(saleDay(s)+'T12:00:00'))} ${esc(hhmm(s.t))}</div><div><b>Local:</b> ${esc(s.label)}</div><div><b>Turno:</b> ${esc(s.shiftN)}</div><div><b>Atendido por:</b> ${esc(s.by||'—')}</div></div>
   <table><thead><tr><th>Descrição</th><th class="print-number">Qtd.</th><th class="print-number">Preço</th><th class="print-number">Total</th></tr></thead><tbody>${rows}</tbody></table>
   <div class="print-totals"><div><span>Subtotal</span><b>${kz(s.sub)}</b></div>${s.disc?`<div><span>Desconto${s.dwhy?' · '+esc(s.dwhy):''}</span><b>−${kz(s.disc)}</b></div>`:''}<div class="print-total"><span>TOTAL</span><b>${kz(s.total)}</b></div><div><span>IVA incluído (${nf(s.iva)}%)</span><b>${kz(ivaPart(s.total,s.iva))}</b></div>${paymentRows}</div>${companyDisclaimer(true)}`;
 }
@@ -2775,7 +2856,7 @@ function reportMetaHtml(rows){
   return `<div class="print-meta">${rows.map(([k,v])=>`<div><b>${esc(k)}:</b> ${esc(String(v==null?'—':v))}</div>`).join('')}</div>`;
 }
 function printDayBody(day){
-  const dc=days.find(x=>x.day===day),r=dc&&dc.report?dc.report:dayReport(day),ss=sales.filter(s=>dayOf(s.t)===day);
+  const dc=days.find(x=>x.day===day),r=dc&&dc.report?dc.report:dayReport(day),ss=sales.filter(s=>saleDay(s)===day);
   const methods=PAYMENT_METHODS.map(k=>`<div><span>${esc(METHODS[k])}</span><b>${kz(r.by&&r.by[k]||0)}</b></div>`).join('');
   const salesRows=ss.map(s=>`<tr><td>${esc(hhmm(s.t))}</td><td>${esc(s.label)}</td><td>${esc(salePaymentLabel(s))}</td><td class="print-number">${kz(s.total)}</td></tr>`).join('');
   const shiftRows=(r.shifts||[]).map(s=>`<tr><td>Turno ${esc(s.n)}</td><td>${esc(s.count)} vendas</td><td class="print-number">${kz(s.total)}</td><td class="print-number">${kz(s.diff)}</td></tr>`).join('');
@@ -2844,7 +2925,7 @@ function sheetCloseShift(){
   <div class="acts"><button class="btn" data-a="closeSheet">Voltar</button><button class="btn dark" data-a="closeShiftOk">Fechar turno</button></div>`);
 }
 function dayReport(day,sourceSales,sourceShifts){
-  const ss=(sourceSales||sales).filter(s=>dayOf(s.t)===day);
+  const ss=(sourceSales||sales).filter(s=>saleDay(s)===day);
   const sh=(sourceShifts||shifts).filter(c=>c.day===day).slice().sort((a,b)=>a.n-b.n||a.t-b.t);
   const by={cash:0,tpa:0,transf:0,express:0},prod={},hours=new Array(24).fill(0);
   let total=0,disc=0,iva=0;
@@ -2874,27 +2955,27 @@ function dayText(r,when){
 }
 function dayCard(day){
   const dc=days.find(d=>d.day===day);
-  if(dc)return `<div class="card"><h3>Dia fechado</h3><div class="kv"><div><span>Fechado às</span><b>${hhmm(dc.t)}</b></div><div><span>Vendas</span><b>${dc.count}</b></div><div class="big"><span>Total do dia</span><b>${kz(dc.total)}</b></div></div><div class="row"><button class="btn primary grow" data-a="dayReport">Ver relatório</button><button class="btn" data-a="x_printDay" data-day="${esc(day)}">Imprimir fecho</button><button class="btn" data-a="x_saveDay" data-day="${esc(day)}">Guardar ficheiro</button><button class="btn grow" data-a="reopenDay">Reabrir dia</button></div></div>`;
+  if(dc)return `<div class="card"><h3>Dia fechado</h3><div class="kv"><div><span>Fechado às</span><b>${hhmm(dc.t)}</b></div><div><span>Vendas</span><b>${dc.count}</b></div><div class="big"><span>Total do dia</span><b>${kz(dc.total)}</b></div></div><div class="row"><button class="btn primary grow" data-a="dayReport">Ver relatório</button><button class="btn" data-a="x_printDay" data-day="${esc(day)}">Imprimir fecho</button><button class="btn" data-a="x_saveDay" data-day="${esc(day)}">Guardar ficheiro</button><button class="btn grow" data-a="reopenDay" data-day="${esc(day)}">Reabrir dia</button></div></div>`;
   const r=dayReport(day),open=openTables().length,why=[];
   if(state.shift)why.push('Fecha o turno '+state.shift.n+' antes de fechar o dia.');
   if(open)why.push('Há '+open+' mesa(s) com pedido por pagar.');
-  if(!r.count)why.push('Ainda não há vendas hoje.');
-  return `<div class="card"><h3>Fecho do dia</h3><div class="kv"><div><span>Turnos fechados</span><b>${r.shifts.length} de 2</b></div><div><span>Vendas</span><b>${r.count}</b></div><div class="big"><span>Total até agora</span><b>${kz(r.total)}</b></div></div>${why.map(w=>`<div class="note">${esc(w)}</div>`).join('')}<button class="btn dark" data-a="closeDay" ${why.length?'disabled':''}>Fechar o dia</button></div>`;
+  if(!r.count&&!businessDayNeedsClose())why.push('Ainda não há vendas neste dia.');
+  return `<div class="card"><h3>Fecho do dia · ${dmy(day+'T12:00:00')}</h3><div class="kv"><div><span>Turnos fechados</span><b>${r.shifts.length} de 2</b></div><div><span>Vendas</span><b>${r.count}</b></div><div class="big"><span>Total até agora</span><b>${kz(r.total)}</b></div></div>${why.map(w=>`<div class="note">${esc(w)}</div>`).join('')}<button class="btn dark" data-a="closeDay" ${why.length?'disabled':''}>Fechar o dia</button></div>`;
 }
 function dayFullText(){
-  const day=dayOf(Date.now()),dc=days.find(d=>d.day===day);
-  const r=dc&&dc.report?dc.report:dayReport(day),when=dc?dc.t:Date.now();
+  const day=businessDay(),dc=days.find(d=>d.day===day);
+  const r=dc&&dc.report?dc.report:dayReport(day),when=day+'T12:00:00';
   return {day:day,txt:dayText(r,when)+stDayBlock()};
 }
 function sheetExport(){
   const f=dayFullText();
   openSheet(`<h3>Exportar fecho do dia</h3><pre id="dtxt">${esc(f.txt)}</pre><p class="sub" style="margin:0">Escolhe o que fazer com o relatório.</p><div class="acts"><button class="btn primary" data-a="x_dayfile">Guardar no aparelho</button><button class="btn" data-a="x_printDay" data-day="${esc(f.day)}">Imprimir / PDF</button><button class="btn" data-a="x_saveDay" data-day="${esc(f.day)}">Guardar na pasta</button><button class="btn primary" data-a="x_wa" data-from="dtxt">Enviar por WhatsApp</button><button class="btn" data-a="closeSheet">Voltar</button></div>`);
 }
-function sheetDay(mode){
-  const day=dayOf(Date.now()),dc=days.find(d=>d.day===day);
-  const r=dc&&dc.report?dc.report:dayReport(day),when=dc?dc.t:Date.now();
+function sheetDay(mode,dayArg){
+  const day=dayArg||businessDay(),dc=days.find(d=>d.day===day);
+  const r=dc&&dc.report?dc.report:dayReport(day),when=day+'T12:00:00';
   const txt=`<pre id="dtxt">${esc(dayText(r,when)+stDayBlock())}</pre>`;
-  if(mode==='close')openSheet(`<h3>Fechar o dia?</h3>${txt}<div class="note">Depois de fechar, não dá para abrir mais turnos hoje, a menos que reabras o dia.</div><div class="acts"><button class="btn" data-a="closeSheet">Voltar</button><button class="btn dark" data-a="closeDayOk">Fechar o dia</button></div>`);
+  if(mode==='close')openSheet(`<h3>Fechar o dia de faturação?</h3>${txt}<div class="note">Depois do fecho, a data de faturação avança para ${dmy(nextDay(day)+'T12:00:00')}.</div><div class="acts"><button class="btn" data-a="closeSheet">Voltar</button><button class="btn dark" data-a="closeDayOk">Fechar o dia</button></div>`);
   else openSheet(`<h3>Relatório do dia</h3>${txt}<div class="acts"><button class="btn primary" data-a="x_export">Exportar fecho</button><button class="btn" data-a="x_printDay" data-day="${esc(day)}">Imprimir / PDF</button><button class="btn" data-a="x_saveDay" data-day="${esc(day)}">Guardar na pasta</button><button class="btn" data-a="x_wa" data-from="dtxt">Enviar por WhatsApp</button><button class="btn" data-a="copy" data-from="dtxt">Copiar</button><button class="btn" data-a="x_bkexport">Guardar cópia de segurança</button><button class="btn" data-a="closeSheet">Fechar</button></div>`);
 }
 function sheetConfirm(msg,act,label){
@@ -2906,7 +2987,7 @@ function ensureOrder(t){return state.orders[t]||(state.orders[t]={lines:[],opene
 function csv(){
   const q=v=>'"'+String(v).replace(/"/g,'""')+'"';
   const rows=[['Data','Hora','Turno','Local','Pagamento','Itens','Subtotal','Desconto','Total'].map(q).join(';')];
-  sales.slice().reverse().forEach(s=>rows.push([dmy(s.t),hhmm(s.t),s.shiftN,s.label,salePaymentLabel(s),s.lines.map(l=>l.qty+'x '+l.name+(l.items?' ('+l.items.map(i=>i.qty+'x '+i.name).join(' + ')+')':'')).join(' | '),s.sub,s.disc,s.total].map(q).join(';')));
+  sales.slice().reverse().forEach(s=>rows.push([dmy(saleDay(s)+'T12:00:00'),hhmm(s.t),s.shiftN,s.label,salePaymentLabel(s),s.lines.map(l=>l.qty+'x '+l.name+(l.items?' ('+l.items.map(i=>i.qty+'x '+i.name).join(' + ')+')':'')).join(' | '),s.sub,s.disc,s.total].map(q).join(';')));
   return '﻿'+rows.join('\r\n');
 }
 function act(a,d){
@@ -2936,8 +3017,8 @@ function act(a,d){
     case 'chooseDocFolder':chooseDocumentFolder().catch(e=>{if(e&&e.name==='AbortError')return;toast(e&&e.message?e.message:'Não foi possível escolher a pasta.')});break;
     case 'openTable':lanOpenTable(d.t);break;
     case 'cat':ui.cat=d.c;render();break;
-    case 'add':{const m=state.menu.find(x=>x.id===d.id);if(!m)break;const o=ensureOrder(ui.table);const l=o.lines.find(x=>x.id===m.id&&!x.note);if(l)l.qty++;else o.lines.push({id:m.id,name:m.name,price:m.price,qty:1,sent:0});save();render();break}
-    case 'inc':case 'dec':{const o=state.orders[ui.table];if(!o)break;const l=o.lines.find(x=>lk(x)===d.id);if(!l)break;if(a==='dec'&&!canVoid()&&l.qty<=l.sent){toast('Só o dono ou o gerente retiram itens já enviados à cozinha');break}l.qty+=a==='inc'?1:-1;if(l.qty<=0)o.lines=o.lines.filter(x=>x!==l);else if(l.sent>l.qty)l.sent=l.qty;if(!o.lines.length)delete state.orders[ui.table];save();render();break}
+    case 'add':{if(businessDaySalesBlocked()){toast('Vendas bloqueadas até fechar o dia de faturação.');break}const m=state.menu.find(x=>x.id===d.id);if(!m)break;const o=ensureOrder(ui.table);const l=o.lines.find(x=>x.id===m.id&&!x.note);if(l)l.qty++;else o.lines.push({id:m.id,name:m.name,price:m.price,qty:1,sent:0});save();render();break}
+    case 'inc':case 'dec':{const o=state.orders[ui.table];if(!o)break;const l=o.lines.find(x=>lk(x)===d.id);if(!l)break;if(a==='inc'&&businessDaySalesBlocked()){toast('Não podes acrescentar itens até fechar o dia de faturação.');break}if(a==='dec'&&!canVoid()&&l.qty<=l.sent){toast('Só o dono ou o gerente retiram itens já enviados à cozinha');break}l.qty+=a==='inc'?1:-1;if(l.qty<=0)o.lines=o.lines.filter(x=>x!==l);else if(l.sent>l.qty)l.sent=l.qty;if(!o.lines.length)delete state.orders[ui.table];save();render();break}
     case 'toticket':{const t=$('#ticket');if(t)t.scrollIntoView({behavior:'smooth',block:'start'});break}
     case 'kitchen':sheetKitchen();break;
     case 'sent':{const o=state.orders[ui.table];if(o){o.lines.forEach(l=>{l.sent=l.qty});save()}closeSheet();render();toast('Marcado como enviado');break}
@@ -2948,20 +3029,22 @@ function act(a,d){
     case 'discoff':{const o=state.orders[ui.table];if(o){o.disc=null;save()}closeSheet();render();break}
     case 'clear':sheetConfirm('Anular o pedido de '+tlabel(ui.table)+'?','clearOk','Anular pedido');break;
     case 'clearOk':lanReleaseCurrentTable();delete state.orders[ui.table];save();closeSheet();ui.view='tables';ui.table=null;render();toast('Pedido anulado');break;
-    case 'pay':ui.pay={method:'cash',received:''};sheetPay();break;
-    case 'split':ui.split={count:2,methods:[],received:[]};sheetSplit();break;
+    case 'pay':{const msg=saleBlockMessage(state.orders[ui.table]);if(msg){toast(msg);break}ui.pay={method:'cash',received:''};sheetPay();break}
+    case 'split':{const msg=saleBlockMessage(state.orders[ui.table]);if(msg){toast(msg);break}ui.split={count:2,methods:[],received:[]};sheetSplit();break}
     case 'splitCount':ui.split.count=Math.max(2,Math.min(8,Number(d.n)||2));sheetSplit();break;
     case 'paym':ui.pay.method=d.m;document.querySelectorAll('[data-a="paym"]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.m===d.m)));updatePayUI();break;
     case 'recvq':{ui.pay.received=d.v;const r=$('#recv');if(r)r.value=d.v;updatePayUI();break}
     case 'confirmPay':{
       const t=ui.table,o=state.orders[t];if(!o||!state.shift)break;
+      const block=saleBlockMessage(o);if(block){toast(block);break}
       const c=calc(o),now=Date.now(),cash=ui.pay.method==='cash',recv=cash?(Number(ui.pay.received)||0):c.total;
       if(cash&&recv<c.total)break;
-      const s={id:'s'+now+'-'+DEVICE_ID,t:now,day:dayOf(now),shiftId:state.shift.id,shiftN:state.shift.n,table:t,label:tlabel(t),lines:o.lines.map(l=>l.combo?{name:l.name,price:l.price,qty:l.qty,items:l.items,orig:l.orig}:{mid:l.id,name:l.name,price:l.price,qty:l.qty}),sub:c.sub,disc:c.disc,dwhy:c.why||'',total:c.total,method:ui.pay.method,received:recv,change:recv-c.total,iva:state.iva,by:ui.user?ui.user.name:''};
+      const s={id:'s'+now+'-'+DEVICE_ID,t:now,day:businessDay(),shiftId:state.shift.id,shiftN:state.shift.n,table:t,label:tlabel(t),lines:o.lines.map(l=>l.combo?{name:l.name,price:l.price,qty:l.qty,items:l.items,orig:l.orig}:{mid:l.id,name:l.name,price:l.price,qty:l.qty}),sub:c.sub,disc:c.disc,dwhy:c.why||'',total:c.total,method:ui.pay.method,received:recv,change:recv-c.total,iva:state.iva,by:ui.user?ui.user.name:''};
       addSale(s);delete state.orders[t];lanLock(t,'release').catch(()=>{});save();ui.view='tables';ui.table=null;render();sheetReceipt(s);break;
     }
     case 'confirmSplit':{
       const t=ui.table,o=state.orders[t];if(!o||!state.shift)break;
+      const block=saleBlockMessage(o);if(block){toast(block);break}
       const c=calc(o),amounts=splitAmounts(c.total,ui.split.count),payments=[];
       let invalid=false;
       amounts.forEach((amount,i)=>{
@@ -2971,10 +3054,22 @@ function act(a,d){
       });
       if(invalid||payments.reduce((sum,p)=>sum+p.amount,0)!==c.total){toast('Confirma os valores recebidos em dinheiro');break}
       const now=Date.now(),recv=payments.filter(p=>p.method==='cash').reduce((sum,p)=>sum+p.received,0),change=payments.reduce((sum,p)=>sum+p.change,0);
-      const s={id:'s'+now+'-'+DEVICE_ID,t:now,day:dayOf(now),shiftId:state.shift.id,shiftN:state.shift.n,table:t,label:tlabel(t),lines:o.lines.map(l=>l.combo?{name:l.name,price:l.price,qty:l.qty,items:l.items,orig:l.orig}:{mid:l.id,name:l.name,price:l.price,qty:l.qty}),sub:c.sub,disc:c.disc,dwhy:c.why||'',total:c.total,method:'split',payments:payments,received:recv,change:change,iva:state.iva,by:ui.user?ui.user.name:''};
+      const s={id:'s'+now+'-'+DEVICE_ID,t:now,day:businessDay(),shiftId:state.shift.id,shiftN:state.shift.n,table:t,label:tlabel(t),lines:o.lines.map(l=>l.combo?{name:l.name,price:l.price,qty:l.qty,items:l.items,orig:l.orig}:{mid:l.id,name:l.name,price:l.price,qty:l.qty}),sub:c.sub,disc:c.disc,dwhy:c.why||'',total:c.total,method:'split',payments:payments,received:recv,change:change,iva:state.iva,by:ui.user?ui.user.name:''};
       addSale(s);delete state.orders[t];lanLock(t,'release').catch(()=>{});save();ui.view='tables';ui.table=null;render();sheetReceipt(s);break;
     }
-    case 'closeSheet':closeSheet();break;
+    case 'closeSheet':closeSheet();render();break;
+    case 'dayPromptLater':ui.dayClosing=false;ui.dayPromptDismissed=businessDay()+':'+dayOf(Date.now());closeSheet();render();break;
+    case 'businessDayClose':{
+      if(!canGo('cash')){ui.dayPromptDismissed=businessDay()+':'+dayOf(Date.now());closeSheet();render();toast('Só o dono ou gerente podem fechar o dia.');break}
+      ui.dayClosing=true;
+      const open=openTables().length;
+      if(open||state.shift){
+        ui.dayPromptDismissed=businessDay()+':'+dayOf(Date.now());
+        closeSheet();ui.view=open?'tables':'cash';ui.table=null;render();
+        toast(open?'Resolve ou anula os pedidos em aberto e fecha o turno.':'Fecha o turno antes de fechar o dia.');
+      }else{closeSheet();sheetDay('close')}
+      break;
+    }
     case 'lock':lock();break;
     case 'theme':sheetTheme();break;
     case 'fullscreen':{
@@ -3019,6 +3114,7 @@ function act(a,d){
       updateCombo();break;
     }
     case 'comboAdd':{
+      if(businessDaySalesBlocked()){toast('Vendas bloqueadas até fechar o dia de faturação.');break}
       const c=comboCalc();if(c.n<2||c.n>8||!ui.table)break;
       const items=state.menu.filter(m=>ui.combo.q[m.id]).map(m=>({id:m.id,name:m.name,price:m.price,qty:ui.combo.q[m.id]}));
       const o=ensureOrder(ui.table);
@@ -3042,21 +3138,42 @@ function act(a,d){
       closeSheet();render();break;
     }
     case 'turno':ui.turnoSel=Number(d.n);document.querySelectorAll('[data-a="turno"]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.n===d.n)));break;
-    case 'openShift':{if(days.some(d=>d.day===dayOf(Date.now()))){toast('O dia já está fechado. Reabre o dia para abrir outro turno.');break}const now=Date.now();state.shift={id:'T'+now+'-'+DEVICE_ID,n:ui.turnoSel||1,start:now,fundo:Number(ui.fundo)||0};ui.fundo='';ui.counted='';save();render();toast('Turno '+state.shift.n+' aberto');break}
+    case 'openShift':{if(businessDaySalesBlocked()){toast('Fecha o dia de faturação antes de abrir um novo turno.');break}if(days.some(d=>d.day===businessDay())){toast('O dia já está fechado. Reabre o dia para abrir outro turno.');break}const now=Date.now(),day=businessDay();state.businessDay=day;state.shift={id:'T'+now+'-'+DEVICE_ID,n:ui.turnoSel||1,start:now,day:day,fundo:Number(ui.fundo)||0};ui.fundo='';ui.counted='';save();render();toast('Turno '+state.shift.n+' aberto');break}
     case 'closeShift':sheetCloseShift();break;
     case 'closeShiftOk':{
       const sh=state.shift,s=sumShift(sh.id),exp=sh.fundo+s.cash-expTot(sh),counted=Number(ui.counted)||0,now=Date.now();
-      addShiftClose({id:'c'+now+'-'+DEVICE_ID,t:now,day:dayOf(now),shiftId:sh.id,n:sh.n,openedAt:sh.start,fundo:sh.fundo,count:s.n,total:s.total,cash:s.cash,tpa:s.tpa,transf:s.transf,express:s.express,expected:exp,exp:expTot(sh),expenses:(sh.exp||[]).map(e=>({desc:e.desc,amount:e.amount})),counted:counted,diff:counted-exp});
+      addShiftClose({id:'c'+now+'-'+DEVICE_ID,t:now,day:validDayKey(sh.day)?sh.day:businessDay(),shiftId:sh.id,n:sh.n,openedAt:sh.start,fundo:sh.fundo,count:s.n,total:s.total,cash:s.cash,tpa:s.tpa,transf:s.transf,express:s.express,expected:exp,exp:expTot(sh),expenses:(sh.exp||[]).map(e=>({desc:e.desc,amount:e.amount})),counted:counted,diff:counted-exp});
       state.shift=null;ui.counted='';save();closeSheet();render();toast('Turno fechado');break;
     }
     case 'dayReport':sheetDay('view');break;
-    case 'closeDay':sheetDay('close');break;
-    case 'closeDayOk':{const day=dayOf(Date.now()),r=dayReport(day);addDayClose({id:'d'+day,t:Date.now(),day:day,count:r.count,total:r.total,diff:r.diff,report:r});closeSheet();render();sheetDay('view');break}
-    case 'reopenDay':sheetConfirm('Reabrir o dia de hoje?','reopenOk','Reabrir dia');break;
-    case 'reopenOk':removeDayClose(dayOf(Date.now()));closeSheet();render();toast('Dia reaberto');break;
+    case 'closeDay':if(businessDayNeedsClose())ui.dayClosing=true;sheetDay('close');break;
+    case 'closeDayOk':{
+      if(!canGo('cash')){toast('Só o dono ou gerente podem fechar o dia.');break}
+      const day=businessDay(),open=openTables().length;
+      if(state.shift||open){toast('Fecha o turno e resolve os pedidos antes de fechar o dia.');break}
+      if(days.some(d=>d.day===day)){toast('Este dia já está fechado.');break}
+      const r=dayReport(day);
+      if(!r.count&&!businessDayNeedsClose()){toast('Ainda não há vendas neste dia.');break}
+      addDayClose({id:'d'+day,t:Date.now(),day:day,count:r.count,total:r.total,diff:r.diff,report:r});
+      state.businessDay=nextDay(day);ui.dayClosing=false;save();ui.dayPromptDismissed=null;closeSheet();render();sheetDay('view',day);break;
+    }
+    case 'reopenDay':{
+      if(!canGo('cash')){toast('Só o dono ou gerente podem reabrir o dia.');break}
+      const day=d.day||businessDay();ui.reopenDay=day;
+      if(!days.some(x=>x.day===day)){ui.reopenDay=null;toast('Esse dia já não está fechado.');break}
+      sheetConfirm('Reabrir o dia '+dmy(day+'T12:00:00')+'?','reopenOk','Reabrir dia');break;
+    }
+    case 'reopenOk':{
+      if(!canGo('cash')){toast('Só o dono ou gerente podem reabrir o dia.');break}
+      const day=ui.reopenDay||businessDay(),active=businessDay();
+      if(!days.some(x=>x.day===day)||day!==active&&nextDay(day)!==active){toast('Só é possível reabrir o dia mais recente antes de iniciar outro.');break}
+      if(nextDay(day)===active&&new Date().getHours()>=7){toast('Não é possível reabrir o dia anterior depois das 07:00.');break}
+      if(state.shift||openTables().length||day!==active&&sales.some(s=>saleDay(s)===active)){toast('Fecha o turno, resolve os pedidos e termina as vendas do dia actual antes de reabrir.');break}
+      removeDayClose(day);state.businessDay=day;ui.dayClosing=false;ui.reopenDay=null;closeSheet();save();render();toast('Dia reaberto');break;
+    }
     case 'csv':{
       if(!sales.length){toast('Ainda não há vendas para exportar');break}
-      const data=csv(),name='vendas-costas-'+dayOf(Date.now())+'.csv';
+      const data=csv(),name='vendas-costas-'+businessDay()+'.csv';
       if(dl){dl.save({filename:name,data:data}).then(()=>toast('Ficheiro guardado'),e=>{if(!e||e.code!=='declined')toast('Não foi possível guardar o ficheiro')})}
       else{toast('Exportação indisponível neste ecrã')}
       break;
@@ -3139,13 +3256,13 @@ document.addEventListener('change',e=>{
   }
 });
 document.addEventListener('keydown',e=>{
-  if(e.key==='Escape'&&ui.sheet)closeSheet();
+  if(e.key==='Escape'&&ui.sheet){closeSheet();if(ui.user)render()}
   if(e.key==='Enter'&&(e.target.id==='cloud-email'||e.target.id==='cloud-password')){e.preventDefault();cloudLogin()}
   if(e.key==='Enter'&&e.target.id==='cloud-recovery-email'){e.preventDefault();cloudRecoverySend()}
   if(e.key==='Enter'&&(e.target.id==='cloud-new-password'||e.target.id==='cloud-new-password2')){e.preventDefault();if(cloudRecovery.mode==='change')cloudChangePassword();else cloudRecoveryComplete()}
   if(!ui.user&&ui.ready&&ui.login.id&&!ui.login.busy){if(/^\d$/.test(e.key))pinKey(e.key);else if(e.key==='Backspace')pinKey('x')}
 });
-setInterval(()=>{if(ui.user&&ui.view==='tables'&&!ui.sheet)render()},60000);
+setInterval(()=>{if(ui.user&&!ui.sheet){if(ui.view==='tables')render();else ensureBusinessDayPrompt()}},60000);
 ['click','keydown','touchstart'].forEach(ev=>document.addEventListener(ev,()=>bump(),{passive:true}));
 setTimeout(markReady,6000);
 window.addEventListener('online',()=>{qRetry();if(db&&dirty)flush();if(cloud.session&&!cloud.active)cloudAttach();else if(cloud.active)cloudPoll()});

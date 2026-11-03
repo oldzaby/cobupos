@@ -38,7 +38,11 @@ O botão **Skin** permite escolher entre **Corp** (painéis areia e botões azui
 O nome da empresa é obrigatório para concluir a primeira configuração. Os outros dados podem ser adicionados ou alterados mais tarde em **Definições → Empresa**.
 
 ## 4. Fecho diário
-Caixa → fechar o(s) turno(s) → **Fechar o dia** → "Enviar por WhatsApp". Abre o WhatsApp com o texto pronto; só falta carregar em enviar.
+O dia de faturação mantém-se depois da meia-noite. Até às 07:00, hora local do aparelho, as vendas continuam associadas ao dia que ainda está aberto. A partir das 07:00, a app pergunta se queres fechar esse dia antes de começar as vendas do dia actual.
+
+Para fechar: termina os pedidos em aberto, fecha o turno no **Caixa** e escolhe **Fechar o dia**. O fecho avança a data de faturação; depois podes abrir o novo turno e começar as vendas. Se escolheres **Agora não**, ficam bloqueados novos pedidos, novos itens e pagamentos até ao fecho. Para concluir pedidos iniciados antes das 07:00, escolhe **Fechar dia anterior** no aviso; nessa preparação, esses pedidos podem ser pagos ou anulados, mas não podem receber itens novos. Um utilizador sem acesso ao Caixa tem de pedir ao dono ou gerente que feche o dia.
+
+Depois do fecho, podes consultar, imprimir, guardar ou enviar o relatório por WhatsApp. O WhatsApp abre com o texto pronto; só falta carregar em enviar.
 
 ## 5. Cópia de segurança (importante)
 Definições → **Guardar cópia** → cria uma palavra-passe com pelo menos 8 caracteres e guarda o ficheiro cifrado no WhatsApp ou Drive, **uma vez por semana**. Se limpares os dados do navegador, desinstalares a app ou trocares de telemóvel, só a cópia te salva. Em "Restaurar cópia" ou "Juntar dados", escolhe o ficheiro e introduz a mesma palavra-passe. **Se a perderes, não é possível recuperar a cópia.** As cópias antigas, sem cifragem, ainda podem ser restauradas ou juntas; a app avisa antes de as importar.
@@ -92,7 +96,8 @@ Sem o executável-servidor ou quando os aparelhos não conseguem comunicar pela 
 - **Skins:** Corp apresenta painéis areia e controlos azuis em relevo, inspirados nos POS clássicos WinREST; Costa's usa uma paleta clássica quente; Biolo apresenta categorias e produtos numa grelha com botões terracota. A escolha é individual por conta.
 - **Primeira utilização:** cria o dono e, no primeiro login, configura a empresa antes de começar a usar as mesas.
 - **Sincronização cloud:** sessão Supabase do dono, sincronização pela internet e acesso protegido por RLS; os PINs COBU da equipa continuam locais.
-- Ao mudar de versão, muda o número em `sw.js` (agora `v23`).
+- O dia de faturação mantém-se após a meia-noite e a app bloqueia novas vendas a partir das 07:00 até ao fecho do dia anterior.
+- Ao mudar de versão, muda o número em `sw.js` (agora `v24`).
 
 ## Limites a conhecer
 - O executável para Windows pode servir como servidor local e sincronizar aparelhos na mesma rede Wi‑Fi. Sem o executável-servidor, usa **Juntar dados** para transferir vendas e fechos manualmente.
@@ -101,4 +106,4 @@ Sem o executável-servidor ou quando os aparelhos não conseguem comunicar pela 
 - Play Store tem taxa única da Google e App Store taxa anual da Apple; não são precisas para usar a app.
 
 ## Atualizar a app
-Substitui `index.html` e `sw.js` no alojamento e aumenta o número em `sw.js` (por exemplo, `v19` → `v20`). A app atualiza na abertura seguinte com internet; os dados não se perdem.
+Substitui `index.html` e `sw.js` no alojamento e aumenta o número em `sw.js` (por exemplo, `v23` → `v24`). A app atualiza na abertura seguinte com internet; os dados não se perdem.
