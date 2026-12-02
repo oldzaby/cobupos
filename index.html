@@ -1142,7 +1142,7 @@ function reconcileClosedBusinessDay(){
     state.businessDay=nextDay(active);save();
   }
 }
-const ui={view:'tables',table:null,cat:null,sheet:null,dayPromptDismissed:null,dayClosing:false,reopenDay:null,pay:{method:'cash',received:''},split:{count:2,methods:[],received:[]},disc:{type:'pct',v:''},counted:'',sync:'local'};
+const ui={view:'tables',table:null,cat:null,sheet:null,dayPromptDismissed:null,dayClosing:false,reopenDay:null,pay:{method:'cash',received:''},split:{count:2,methods:[],received:[]},disc:{type:'pct',v:''},counted:'',sync:'local',historyDay:businessDay(),historyTable:'',historyRows:[],historyLoading:false,historyError:''};
 ui.user=null;ui.ready=false;ui.login=freshLogin();
 ui.storageStatus='';ui.printDoc=null;
 let db=null,dl=STANDALONE?{save:saveFileLocal}:null,rev=0,dirty=false,saving=false,saveTimer=null;
@@ -1160,6 +1160,7 @@ const cloud={
   ownerId:'',revision:0,base:null,pollTimer:null,pushTimer:null,pushing:false,
   authBusy:false,error:'',email:'',conflictNotice:''
 };
+const salesArchive={available:false,error:'',pushTimer:null,pushing:false,notice:''};
 const cloudRecovery={mode:'',token:'',error:'',busy:false};
 function cloudCaptureRecovery(){
   const params=new URLSearchParams(location.hash.slice(1));
@@ -1178,7 +1179,7 @@ function cloudCaptureRecovery(){
 cloudCaptureRecovery();
 
 /* ---------- armazenamento ---------- */
-function setSync(s){ui.sync=s;paintChips()}
+function setSync(s){if(s==='cloud'&&cloud.active&&salesArchive.error)s='error';ui.sync=s;paintChips()}
 function lanSnapshot(){
   return {state:clone(state),sales:sales.slice(0,3000),shifts:shifts.slice(0,400),days:days.slice(0,400),stk:clone(stk),smovs:smovs.slice(0,500)};
 }
@@ -1396,6 +1397,109 @@ async function cloudFetch(path,options,authenticated,retry){
   }
   return {response:response,data:data};
 }
+function cloudArchiveSchedule(delay){
+  if(!cloud.active)return;
+  clearTimeout(salesArchive.pushTimer);
+  salesArchive.pushTimer=setTimeout(()=>cloudArchivePush().catch(error=>{
+    salesArchive.error=cloudArchiveError(error);
+    setSync('error');
+    if(salesArchive.notice!==salesArchive.error){salesArchive.notice=salesArchive.error;toast('Histórico cloud pendente: '+salesArchive.error)}
+    cloudArchiveSchedule(30000);
+  }),Number(delay)||250);
+}
+function cloudArchiveError(error){
+  if(error&&error.status===404)return 'A tabela de histórico não existe na cloud. Executa supabase/sales-history.sql no SQL Editor do Supabase.';
+  return error&&error.message?error.message:'Não foi possível sincronizar o histórico de vendas.';
+}
+async function cloudArchivePush(){
+  if(!cloud.active||!salesArchive.available||salesArchive.pushing)return;
+  salesArchive.pushing=true;
+  try{
+    const pending=await archivePendingSales(cloud.ownerId,100);
+    if(!pending.length){salesArchive.error='';salesArchive.notice='';return}
+    const rows=pending.map(row=>({
+      owner_id:cloud.ownerId,sale_id:row.id,business_day:row.day,sold_at:row.t,
+      table_id:row.table,table_label:String(row.payload.label||row.table),payload:row.payload
+    }));
+    await cloudFetch('/rest/v1/pos_sales_archive?on_conflict=owner_id,sale_id',{
+      method:'POST',
+      headers:{'Content-Type':'application/json',Prefer:'resolution=merge-duplicates,return=minimal'},
+      body:JSON.stringify(rows)
+    });
+    await archiveMarkSynced(pending.map(row=>row.id),cloud.ownerId);
+    salesArchive.error='';salesArchive.notice='';
+    if((await archivePendingSales(cloud.ownerId,1)).length)cloudArchiveSchedule(0);
+  }finally{salesArchive.pushing=false}
+}
+async function cloudArchiveSearch(day,table){
+  const rows=[];
+  let offset=0;
+  while(true){
+    const params=new URLSearchParams();
+    params.set('select','payload');
+    params.set('owner_id','eq.'+cloud.ownerId);
+    params.set('business_day','eq.'+day);
+    if(table)params.set('table_id','eq.'+table);
+    params.set('order','sold_at.desc,sale_id.desc');
+    params.set('limit','500');
+    params.set('offset',String(offset));
+    const result=await cloudFetch('/rest/v1/pos_sales_archive?'+params.toString());
+    const batch=Array.isArray(result.data)?result.data:[];
+    batch.forEach(row=>{if(row&&row.payload)rows.push(row.payload)});
+    if(batch.length<500)break;
+    offset+=batch.length;
+  }
+  return rows;
+}
+async function cloudArchiveAll(){
+  const rows=[];
+  let offset=0;
+  while(true){
+    const params=new URLSearchParams();
+    params.set('select','payload');
+    params.set('owner_id','eq.'+cloud.ownerId);
+    params.set('order','sold_at.asc,sale_id.asc');
+    params.set('limit','500');
+    params.set('offset',String(offset));
+    const result=await cloudFetch('/rest/v1/pos_sales_archive?'+params.toString());
+    const batch=Array.isArray(result.data)?result.data:[];
+    batch.forEach(row=>{if(row&&row.payload)rows.push(row.payload)});
+    if(batch.length<500)break;
+    offset+=batch.length;
+  }
+  return rows;
+}
+async function loadSalesHistory(){
+  ui.historyLoading=true;ui.historyError='';ui.historyRows=[];render();
+  try{
+    if(!validDayKey(ui.historyDay))throw new Error('Escolhe uma data válida.');
+    let local=[];
+    let remote=[],issue='';
+    if(salesArchive.available){
+      try{local=await archiveSearchLocal(ui.historyDay,ui.historyTable)}
+      catch(error){issue=error&&error.message?error.message:'Não foi possível pesquisar o arquivo local.'}
+    }else issue=salesArchive.error||'O arquivo local não está disponível neste aparelho.';
+    if(cloud.active){
+      try{
+        remote=await cloudArchiveSearch(ui.historyDay,ui.historyTable);
+        try{await archiveMergeSales(remote,cloud.ownerId)}catch(cacheError){issue=cacheError&&cacheError.message?cacheError.message:'Não foi possível guardar a pesquisa para consulta offline.'}
+      }catch(error){issue=cloudArchiveError(error);setSync('error')}
+    }
+    const byId=new Map();
+    local.concat(remote).forEach(s=>{if(s&&s.id)byId.set(s.id,s)});
+    ui.historyRows=Array.from(byId.values()).sort((a,b)=>(Number(b.t)||0)-(Number(a.t)||0));
+    if(issue)ui.historyError=issue;
+    else if(!cloud.active)ui.historyError=salesArchive.available?
+      'A mostrar apenas o arquivo deste aparelho. Liga a conta cloud para consultar vendas arquivadas noutros aparelhos.':
+      salesArchive.error||'O arquivo local não está disponível; liga a conta cloud para pesquisar o histórico.';
+  }catch(error){
+    ui.historyError=cloud.active?cloudArchiveError(error):error&&error.message?error.message:'Não foi possível consultar o histórico.';
+    setSync(cloud.active?'error':ui.sync);
+  }finally{
+    ui.historyLoading=false;
+    if(ui.view==='history')render();
+  }
+}
 function cloudSaveSession(session){
   if(!session||!session.access_token||!session.refresh_token||!session.user||!session.user.id)
     throw new Error('O Supabase não devolveu uma sessão válida.');
@@ -1404,7 +1508,7 @@ function cloudSaveSession(session){
   lsSet(LS+'-cloud-session',session);
 }
 function cloudClearSession(){
-  clearInterval(cloud.pollTimer);clearTimeout(cloud.pushTimer);
+  clearInterval(cloud.pollTimer);clearTimeout(cloud.pushTimer);clearTimeout(salesArchive.pushTimer);
   cloud.pollTimer=null;cloud.pushTimer=null;cloud.active=false;cloud.ownerId='';
   cloud.revision=0;cloud.base=null;cloud.session=null;
   lsSet(LS+'-cloud-session',null);
@@ -1559,7 +1663,11 @@ async function cloudAttach(){
       await cloudRefresh();
     cloud.ownerId=cloud.session.user.id;cloud.active=true;
     await cloudLoadState();
-    cloud.error='';setSync('cloud');cloudStartPolling();markReady();
+    if(salesArchive.available){
+      try{await archiveMergeSales(sales)}
+      catch(error){salesArchive.error=error&&error.message?error.message:'Não foi possível arquivar vendas cloud neste aparelho.'}
+    }
+    cloud.error='';setSync('cloud');cloudStartPolling();cloudArchiveSchedule(0);markReady();
   }catch(error){
     cloud.active=false;
     if(error.status===400||error.status===401){
@@ -1804,11 +1912,126 @@ function persistLists(){lsSet(LS+'-sales',sales.slice(0,3000));lsSet(LS+'-shifts
 function deviceDb(){
   if(!('indexedDB' in window))return Promise.reject(new Error('Armazenamento local avançado indisponível neste navegador.'));
   return new Promise((resolve,reject)=>{
-    const request=indexedDB.open('costas-pos-device',1);
-    request.onupgradeneeded=()=>{if(!request.result.objectStoreNames.contains('handles'))request.result.createObjectStore('handles')};
-    request.onsuccess=()=>resolve(request.result);
+    const request=indexedDB.open('costas-pos-device',2);
+    request.onupgradeneeded=()=>{
+      const dbLocal=request.result;
+      if(!dbLocal.objectStoreNames.contains('handles'))dbLocal.createObjectStore('handles');
+      if(!dbLocal.objectStoreNames.contains('sales')){
+        const store=dbLocal.createObjectStore('sales',{keyPath:'id'});
+        store.createIndex('day','day',{unique:false});
+        store.createIndex('day_table',['day','table'],{unique:false});
+        store.createIndex('cloudOwnerId','cloudOwnerId',{unique:false});
+      }
+    };
+    request.onsuccess=()=>{request.result.onversionchange=()=>request.result.close();resolve(request.result)};
     request.onerror=()=>reject(request.error||new Error('Não foi possível abrir o armazenamento local.'));
+    request.onblocked=()=>reject(new Error('Fecha as outras janelas do COBU para preparar o arquivo de vendas.'));
   });
+}
+function archiveEntry(s,ownerId){
+  return {id:s.id,day:saleDay(s),table:String(s.table||''),t:Number(s.t)||0,payload:clone(s),cloudOwnerId:ownerId||''};
+}
+async function archiveMergeSales(items,ownerId){
+  const dbLocal=await deviceDb();
+  await new Promise((resolve,reject)=>{
+    const tx=dbLocal.transaction('sales','readwrite'),store=tx.objectStore('sales');
+    (Array.isArray(items)?items:[]).forEach(s=>{
+      if(!s||typeof s.id!=='string')return;
+      const request=store.get(s.id);
+      request.onsuccess=()=>{
+        if(!request.result)store.put(archiveEntry(s,ownerId));
+        else if(ownerId&&request.result.cloudOwnerId!==ownerId){
+          const current=request.result;current.cloudOwnerId=ownerId;store.put(current);
+        }
+      };
+      request.onerror=()=>tx.abort();
+    });
+    tx.oncomplete=resolve;
+    tx.onerror=()=>reject(tx.error||new Error('Não foi possível guardar o histórico local de vendas.'));
+    tx.onabort=()=>reject(tx.error||new Error('Não foi possível guardar o histórico local de vendas.'));
+  });
+  dbLocal.close();
+  salesArchive.available=true;salesArchive.error='';
+}
+async function archivePutSale(s){
+  const dbLocal=await deviceDb();
+  await new Promise((resolve,reject)=>{
+    const tx=dbLocal.transaction('sales','readwrite');
+    tx.objectStore('sales').put(archiveEntry(s,''));
+    tx.oncomplete=resolve;
+    tx.onerror=()=>reject(tx.error||new Error('Não foi possível guardar a venda no arquivo local.'));
+    tx.onabort=()=>reject(tx.error||new Error('Não foi possível guardar a venda no arquivo local.'));
+  });
+  dbLocal.close();
+  salesArchive.available=true;salesArchive.error='';
+}
+async function archiveReplaceSales(items){
+  const dbLocal=await deviceDb();
+  await new Promise((resolve,reject)=>{
+    const tx=dbLocal.transaction('sales','readwrite'),store=tx.objectStore('sales');
+    store.clear();
+    (Array.isArray(items)?items:[]).forEach(s=>{if(s&&typeof s.id==='string')store.put(archiveEntry(s,''))});
+    tx.oncomplete=resolve;
+    tx.onerror=()=>reject(tx.error||new Error('Não foi possível substituir o arquivo local de vendas.'));
+    tx.onabort=()=>reject(tx.error||new Error('Não foi possível substituir o arquivo local de vendas.'));
+  });
+  dbLocal.close();
+  salesArchive.available=true;
+}
+async function archiveAllSales(){
+  const dbLocal=await deviceDb();
+  const rows=await new Promise((resolve,reject)=>{
+    const tx=dbLocal.transaction('sales','readonly'),request=tx.objectStore('sales').getAll();
+    request.onsuccess=()=>resolve(request.result||[]);
+    request.onerror=()=>reject(request.error||new Error('Não foi possível ler o arquivo local de vendas.'));
+  });
+  dbLocal.close();
+  return rows.filter(row=>!cloud.active||!row.cloudOwnerId||row.cloudOwnerId===cloud.ownerId).map(row=>row.payload);
+}
+async function archiveSearchLocal(day,table){
+  const dbLocal=await deviceDb();
+  const rows=await new Promise((resolve,reject)=>{
+    const tx=dbLocal.transaction('sales','readonly'),store=tx.objectStore('sales');
+    const request=table?
+      store.index('day_table').getAll(IDBKeyRange.only([day,table])):
+      store.index('day').getAll(IDBKeyRange.only(day));
+    request.onsuccess=()=>resolve(request.result||[]);
+    request.onerror=()=>reject(request.error||new Error('Não foi possível pesquisar o histórico local.'));
+  });
+  dbLocal.close();
+  return rows.filter(row=>!cloud.active||!row.cloudOwnerId||row.cloudOwnerId===cloud.ownerId).map(row=>row.payload);
+}
+async function archivePendingSales(ownerId,limit){
+  const dbLocal=await deviceDb();
+  const rows=await new Promise((resolve,reject)=>{
+    const tx=dbLocal.transaction('sales','readonly'),request=tx.objectStore('sales').index('cloudOwnerId').getAll(IDBKeyRange.only(''),limit);
+    request.onsuccess=()=>resolve(request.result||[]);
+    request.onerror=()=>reject(request.error||new Error('Não foi possível ler vendas pendentes de sincronização.'));
+  });
+  dbLocal.close();
+  return rows.filter(row=>row.cloudOwnerId!==ownerId);
+}
+async function archiveMarkSynced(ids,ownerId){
+  const dbLocal=await deviceDb();
+  await new Promise((resolve,reject)=>{
+    const tx=dbLocal.transaction('sales','readwrite'),store=tx.objectStore('sales');
+    ids.forEach(id=>{
+      const request=store.get(id);
+      request.onsuccess=()=>{if(request.result){request.result.cloudOwnerId=ownerId;store.put(request.result)}};
+      request.onerror=()=>tx.abort();
+    });
+    tx.oncomplete=resolve;
+    tx.onerror=()=>reject(tx.error||new Error('Não foi possível atualizar o estado do arquivo local.'));
+    tx.onabort=()=>reject(tx.error||new Error('Não foi possível atualizar o estado do arquivo local.'));
+  });
+  dbLocal.close();
+}
+async function migrateSalesArchive(){
+  const marker=LS+'-sales-archive-v1';
+  if(lsGet(marker,false)){salesArchive.available=true;return}
+  await archiveMergeSales(sales);
+  lsSet(marker,true);
+  salesArchive.available=true;salesArchive.error='';
 }
 async function storeDirectoryHandle(handle){
   const dbLocal=await deviceDb();
@@ -1944,12 +2167,18 @@ function removeDayClose(day){
 function addSale(s){
   sales.unshift(s);persistLists();
   dbPut('sales/'+s.id,s);
+  archivePutSale(s).then(()=>{if(cloud.active)cloudArchiveSchedule(0)}).catch(error=>{
+    salesArchive.error=error&&error.message?error.message:'Não foi possível guardar a venda no arquivo local.';
+    toast('Arquivo histórico indisponível: '+salesArchive.error);
+  });
 }
 function addShiftClose(c){
   shifts.unshift(c);persistLists();
   dbPut('shifts/'+c.id,c);
 }
 async function attach(){
+  try{await migrateSalesArchive()}
+  catch(error){salesArchive.error=error&&error.message?error.message:'Não foi possível preparar o arquivo local de vendas.';toast(salesArchive.error)}
   try{
     if(await lanAttach())return;
     if(STANDALONE&&await cloudAttach())return;
@@ -2290,7 +2519,7 @@ function monthData(key){
 function vReport(){
   if(!ui.month)ui.month=businessDay().slice(0,7);
   const ym=ui.month.split('-').map(Number),Y=ym[0],M=ym[1],md=monthData(ui.month);
-  let h=`<div class="view"><div class="row"><h2 class="grow" style="min-width:max-content">Relatórios</h2><div class="mnav"><button class="btn sm" data-a="mprev" aria-label="Mês anterior">‹</button><b>${MESES[M-1]} ${Y}</b><button class="btn sm" data-a="mnext" aria-label="Mês seguinte">›</button></div></div>`;
+  let h=`<div class="view"><div class="row"><h2 class="grow" style="min-width:max-content">Relatórios</h2><div class="mnav"><button class="btn sm" data-a="mprev" aria-label="Mês anterior">‹</button><b>${MESES[M-1]} ${Y}</b><button class="btn sm" data-a="mnext" aria-label="Mês seguinte">›</button></div><button class="btn sm" data-a="salesHistory">Histórico de vendas</button></div>`;
   if(!md.list.length)return h+`<div class="card"><h3>Sem dados em ${MESES[M-1].toLowerCase()}</h3><p class="sub" style="margin:0">Os relatórios usam os dias fechados no Caixa, mais o dia de hoje. Fecha o dia para ele entrar aqui.</p></div></div>`;
   const best=md.list.reduce((a,b)=>b.r.total>a.r.total?b:a),bd=best.day.split('-');
   const cmp=monthCmp(ui.month,md);
@@ -2317,6 +2546,35 @@ function vReport(){
   h+='<details class="det"><summary>Ver como tabela</summary><div class="tablewrap"><table><thead><tr><th>Dia</th><th class="r">Vendas</th><th class="r">Total</th></tr></thead><tbody>'+md.list.map(x=>`<tr><td class="num">${x.day.slice(8)}/${x.day.slice(5,7)}${x.live?' (em curso)':''}</td><td class="r num">${x.r.count}</td><td class="r num">${kz(x.r.total)}</td></tr>`).join('')+'</tbody></table></div></details>';
   h+='<p class="sub" style="margin:0">Conta os dias fechados no Caixa e o dia de hoje.</p>';
   return h+'</div>';
+}
+function historySaleDetails(s){
+  const lines=(s.lines||[]).map(line=>{
+    const components=line.items&&line.items.length?
+      '<small class="sub">'+line.items.map(item=>nf(item.qty*line.qty)+'× '+esc(item.name)).join(' · ')+'</small>':'';
+    return `<div class="kv"><span>${nf(line.qty)}× ${esc(line.name)}${components}</span><b>${kz(line.qty*line.price)}</b></div>`;
+  }).join('');
+  const payments=salePayments(s).map(payment=>
+    `<div class="kv"><span>${payment.person?'Pessoa '+esc(payment.person)+' · ':''}${esc(METHODS[payment.method]||payment.method||'Pagamento')}</span><b>${kz(payment.amount||0)}${payment.change?` · troco ${kz(payment.change)}`:''}</b></div>`
+  ).join('');
+  const discount=Number(s.disc)||0;
+  return `<details class="det"><summary><span class="num">${esc(hhmm(s.t))}</span> · ${esc(s.label||s.table||'Venda')} · ${kz(s.total)}</summary>
+    <div class="card"><p class="sub" style="margin:0">${dmy(saleDay(s)+'T12:00:00')} · Turno ${esc(s.shiftN||'—')} · Atendido por ${esc(s.by||'—')}</p>
+    <div class="kv">${lines}</div><hr><div class="kv"><div class="kv"><span>Subtotal</span><b>${kz(s.sub||0)}</b></div>${discount?`<div class="kv"><span>Desconto${s.dwhy?' · '+esc(s.dwhy):''}</span><b>−${kz(discount)}</b></div>`:''}<div class="kv"><span>IVA incluído</span><b>${kz(ivaPart(s.total||0,s.iva||0))}</b></div><div class="kv"><span>Total</span><b>${kz(s.total||0)}</b></div>${payments}</div>
+    ${s.received!=null?`<div class="kv"><span>Recebido / troco</span><b>${kz(s.received||0)} / ${kz(s.change||0)}</b></div>`:''}</div></details>`;
+}
+function vSalesHistory(){
+  const options=state.room.map(room=>`<option value="${esc(room.id)}" ${ui.historyTable===room.id?'selected':''}>${esc(tlabel(room.id))}</option>`).join('');
+  const rows=ui.historyRows.length?ui.historyRows.map(historySaleDetails).join(''):
+    ui.historyLoading?'':`<p class="sub" style="margin:0">Não há vendas para os filtros escolhidos.</p>`;
+  return `<div class="view"><div class="row"><button class="btn sm" data-a="go" data-v="report">← Relatórios</button><h2 class="grow">Histórico de vendas</h2></div>
+    <p class="sub" style="margin:0">Consulta contas fechadas por dia e mesa. Cada conta mantém os itens, quantidades, preços, descontos e pagamentos registados.</p>
+    <div class="card"><div class="row"><div class="field"><label for="sales-history-day">Dia de faturação</label><input class="in" id="sales-history-day" type="date" value="${esc(ui.historyDay)}"></div>
+      <div class="field"><label for="sales-history-table">Mesa</label><select class="in txt" id="sales-history-table"><option value="">Todas as mesas</option>${options}</select></div>
+      <button class="btn primary" data-a="salesHistorySearch" ${ui.historyLoading?'disabled':''}>${ui.historyLoading?'A pesquisar…':'Pesquisar'}</button></div>
+      ${ui.historyError?`<p class="note" role="status">${esc(ui.historyError)}</p>`:''}
+      ${ui.historyLoading?'<p class="sub" role="status">A carregar vendas…</p>':''}
+      ${ui.historyRows.length?`<p class="sub" style="margin:0">${ui.historyRows.length} ${ui.historyRows.length===1?'conta encontrada':'contas encontradas'} · Total: <b>${kz(ui.historyRows.reduce((sum,s)=>sum+(Number(s.total)||0),0))}</b></p>${rows}`:!ui.historyLoading?rows:''}
+    </div></div>`;
 }
 function showTip(el,x,y){
   const t=$('#tip');if(!t)return;
@@ -2657,10 +2915,11 @@ function render(){
   const cu=$('#chip-user');cu.textContent=ui.user.name+' · Bloquear';
   ['tables','cash','report','stock','menu','team'].forEach(k=>{$('#nav-'+k).hidden=!canGo(k)});
   if(ui.view==='companySetup'&&ui.user.role!=='dono')ui.view='tables';
-  else if(ui.view!=='order'&&ui.view!=='companySetup'&&!canGo(ui.view))ui.view='tables';
+  else if(ui.view!=='order'&&ui.view!=='history'&&ui.view!=='companySetup'&&!canGo(ui.view))ui.view='tables';
+  else if(ui.view==='history'&&!canGo('report'))ui.view='tables';
   const v=ui.view;
-  ['tables','cash','report','stock','menu','team'].forEach(k=>{const b=$('#nav-'+k);if(k===v||(v==='order'&&k==='tables'))b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});
-  $('#app').innerHTML=v==='tables'?vTables():v==='order'?vOrder():v==='cash'?vCash():v==='report'?vReport():v==='stock'?vStock():v==='team'?vTeam():v==='settings'?vSettings():v==='companySetup'?vCompany(true):v==='company'?vCompany(false):vMenu();
+  ['tables','cash','report','stock','menu','team'].forEach(k=>{const b=$('#nav-'+k);if(k===v||(v==='order'&&k==='tables')||(v==='history'&&k==='report'))b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});
+  $('#app').innerHTML=v==='tables'?vTables():v==='order'?vOrder():v==='cash'?vCash():v==='report'?vReport():v==='history'?vSalesHistory():v==='stock'?vStock():v==='team'?vTeam():v==='settings'?vSettings():v==='companySetup'?vCompany(true):v==='company'?vCompany(false):vMenu();
   const cs=$('#chip-settings');cs.hidden=!canGo('settings');
   if(v==='settings')cs.setAttribute('aria-current','page');else cs.removeAttribute('aria-current');
   bkBanner(v);
@@ -2996,6 +3255,12 @@ function act(a,d){
   if(a.indexOf('x_')===0){xAct(a,d);return}
   switch(a){
     case 'go':if(!canGo(d.v))break;if(ui.view==='order'&&d.v!=='order')lanReleaseCurrentTable();ui.view=d.v;ui.table=null;closeSheet();render();window.scrollTo(0,0);break;
+    case 'salesHistory':ui.historyDay=ui.historyDay||businessDay();ui.historyTable='';ui.historyRows=[];ui.historyError='';ui.view='history';render();window.scrollTo(0,0);loadSalesHistory();break;
+    case 'salesHistorySearch':{
+      const day=$('#sales-history-day'),table=$('#sales-history-table');
+      ui.historyDay=day&&day.value||ui.historyDay;ui.historyTable=table&&table.value||'';
+      loadSalesHistory();break;
+    }
     case 'cloudLogin':cloudLogin();break;
     case 'cloudRecovery':cloudRecovery.mode='request';cloudRecovery.error='';renderLogin();break;
     case 'cloudChangeCurrent':cloudRecovery.mode='change';cloudRecovery.error='';renderLogin();break;
@@ -3265,7 +3530,7 @@ document.addEventListener('keydown',e=>{
 setInterval(()=>{if(ui.user&&!ui.sheet){if(ui.view==='tables')render();else ensureBusinessDayPrompt()}},60000);
 ['click','keydown','touchstart'].forEach(ev=>document.addEventListener(ev,()=>bump(),{passive:true}));
 setTimeout(markReady,6000);
-window.addEventListener('online',()=>{qRetry();if(db&&dirty)flush();if(cloud.session&&!cloud.active)cloudAttach();else if(cloud.active)cloudPoll()});
+window.addEventListener('online',()=>{qRetry();if(db&&dirty)flush();if(cloud.session&&!cloud.active)cloudAttach();else if(cloud.active){cloudPoll();cloudArchiveSchedule(0)}});
 setInterval(qRetry,30000);
 {
   const cf=$('#chip-full'),can=document.fullscreenEnabled||document.webkitFullscreenEnabled;
@@ -3702,7 +3967,7 @@ function stDayBlock(){
   if(miss.length)o.push('Sem ficha: '+miss.slice(0,4).join(', '));
   return o.join('\n');
 }
-const BK_ITERATIONS=310000,BK_FORMAT='costas-pos-encrypted-backup',BK_AAD='costas-pos-backup:v2';
+const BK_ITERATIONS=310000,BK_FORMAT='costas-pos-encrypted-backup',BK_AAD='costas-pos-backup:v2',BK_AAD_V3='costas-pos-backup:v3';
 let xBk=null,xBkPending=null;
 function bkBase64(bytes){
   let binary='';
@@ -3721,11 +3986,18 @@ async function bkKey(password,salt){
 async function bkEncrypt(plain,password){
   if(!window.crypto||!crypto.subtle)throw new Error('Cifragem indisponível neste navegador.');
   const salt=crypto.getRandomValues(new Uint8Array(16)),iv=crypto.getRandomValues(new Uint8Array(12)),key=await bkKey(password,salt);
-  const data=await crypto.subtle.encrypt({name:'AES-GCM',iv:iv,additionalData:new TextEncoder().encode(BK_AAD)},key,new TextEncoder().encode(plain));
-  return JSON.stringify({format:BK_FORMAT,v:2,kdf:'PBKDF2-SHA-256',iterations:BK_ITERATIONS,cipher:'AES-256-GCM',salt:bkBase64(salt),iv:bkBase64(iv),data:bkBase64(new Uint8Array(data))});
+  let bytes=new TextEncoder().encode(plain),compression='';
+  if(typeof CompressionStream==='function'&&typeof DecompressionStream==='function'){
+    const stream=new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'));
+    const compressed=new Uint8Array(await new Response(stream).arrayBuffer());
+    if(compressed.length<bytes.length){bytes=compressed;compression='gzip'}
+  }
+  const version=compression?3:2,aad=version===3?BK_AAD_V3:BK_AAD;
+  const data=await crypto.subtle.encrypt({name:'AES-GCM',iv:iv,additionalData:new TextEncoder().encode(aad)},key,bytes);
+  return JSON.stringify({format:BK_FORMAT,v:version,kdf:'PBKDF2-SHA-256',iterations:BK_ITERATIONS,cipher:'AES-256-GCM',compression:compression||undefined,salt:bkBase64(salt),iv:bkBase64(iv),data:bkBase64(new Uint8Array(data))});
 }
 function bkValidEnvelope(o){
-  if(!o||o.format!==BK_FORMAT||o.v!==2||o.kdf!=='PBKDF2-SHA-256'||o.iterations!==BK_ITERATIONS||o.cipher!=='AES-256-GCM'||typeof o.salt!=='string'||typeof o.iv!=='string'||typeof o.data!=='string')return false;
+  if(!o||o.format!==BK_FORMAT||(o.v!==2&&o.v!==3)||o.kdf!=='PBKDF2-SHA-256'||o.iterations!==BK_ITERATIONS||o.cipher!=='AES-256-GCM'||(o.v===2&&o.compression!==undefined)||(o.v===3&&o.compression!=='gzip')||typeof o.salt!=='string'||typeof o.iv!=='string'||typeof o.data!=='string')return false;
   try{return bkUnbase64(o.salt).length===16&&bkUnbase64(o.iv).length===12&&bkUnbase64(o.data).length>=16}catch(e){return false}
 }
 function bkValidate(o){
@@ -3764,12 +4036,13 @@ function bkMergeRecords(current,incoming,prefix,remap){
   });
   return {items:out,added:added,idMap:idMap};
 }
-function bkMerge(){
+async function bkMerge(){
   if(!xBk)throw new Error('Não há uma cópia pronta para juntar.');
   if(xBk.state.shift)throw new Error('Fecha o turno no aparelho de origem e cria uma cópia nova antes de juntar os dados.');
   const sourceDevice=String(xBk.deviceId||'legacy').replace(/[^a-zA-Z0-9_-]/g,'').slice(0,40)||'legacy';
   const shiftMerge=bkMergeRecords(shifts,xBk.shifts,sourceDevice);
-  const saleMerge=bkMergeRecords(sales,xBk.sales,sourceDevice,item=>{
+  const localSales=salesArchive.available?await archiveAllSales():sales;
+  const saleMerge=bkMergeRecords(localSales,xBk.sales,sourceDevice,item=>{
     if(item.shiftId&&shiftMerge.idMap[item.shiftId])item.shiftId=shiftMerge.idMap[item.shiftId];
   });
   const localProducts=stk.produtos,remoteProducts=xBk.stk&&Array.isArray(xBk.stk.produtos)?xBk.stk.produtos:[];
@@ -3808,6 +4081,11 @@ function bkMerge(){
     Object.keys(old).forEach(k=>{try{if(old[k]===null)localStorage.removeItem(k);else localStorage.setItem(k,old[k])}catch(ignore){}});
     throw new Error('Não foi possível guardar todos os dados da fusão. Liberta espaço e tenta novamente.');
   }
+  try{await archiveMergeSales(saleMerge.items)}
+  catch(e){
+    Object.keys(old).forEach(k=>{try{if(old[k]===null)localStorage.removeItem(k);else localStorage.setItem(k,old[k])}catch(ignore){}});
+    throw new Error('Não foi possível guardar o arquivo de vendas: '+(e&&e.message?e.message:'erro de armazenamento.'));
+  }
   sales=salesAll;shifts=shiftsAll;days=daysAll;smovs=movementsAll;
   saleMerge.added.forEach(x=>dbPut('sales/'+x.id,x));
   shiftMerge.added.forEach(x=>dbPut('shifts/'+x.id,x));
@@ -3815,6 +4093,7 @@ function bkMerge(){
   movementMerge.added.forEach(x=>dbPut('stockmovs/'+x.id,x));
   const result={sales:saleMerge.added.length,shifts:shiftMerge.added.length,movements:movementMerge.added.length,skippedMovements:skippedMovements,skippedCounts:skippedCounts,truncatedMovements:truncatedMovements};
   xBk=null;xBkPending=null;closeSheet();render();
+  if(cloud.active)cloudArchiveSchedule(0);
   toast(result.sales+' vendas, '+result.shifts+' fechos e '+result.movements+' movimentos novos'+(result.skippedMovements||result.skippedCounts||result.truncatedMovements?' · faz nova contagem do estoque':''));
 }
 function bkPasswordSheet(mode){
@@ -3828,7 +4107,15 @@ function bkPasswordSheet(mode){
 function bkError(message){const el=$('#bk-err');if(el)el.textContent=message;else toast(message)}
 async function bkExport(password){
   try{
-    const data=await bkEncrypt(JSON.stringify({app:'costas-pos',v:1,t:Date.now(),deviceId:DEVICE_ID,state:state,sales:sales,shifts:shifts,days:days,stk:stk,smovs:smovs}),password);
+    const archivedSales=await archiveAllSales();
+    const allSales=new Map();
+    sales.concat(archivedSales).forEach(s=>{if(s&&s.id)allSales.set(s.id,s)});
+    if(cloud.active){
+      const remoteSales=await cloudArchiveAll();
+      remoteSales.forEach(s=>{if(s&&s.id)allSales.set(s.id,s)});
+      await archiveMergeSales(remoteSales,cloud.ownerId);
+    }
+    const data=await bkEncrypt(JSON.stringify({app:'costas-pos',v:1,t:Date.now(),deviceId:DEVICE_ID,state:state,sales:Array.from(allSales.values()).sort((a,b)=>b.t-a.t),shifts:shifts,days:days,stk:stk,smovs:smovs}),password);
     await saveFileLocal({filename:'costas-pos-copia-'+dayOf(Date.now())+'.json',data:data});
     lsSet(LS+'-lastbk',Date.now());closeSheet();render();toast('Cópia cifrada guardada');
   }catch(e){if(!e||e.code!=='declined')bkError(e&&e.message?e.message:'Não foi possível cifrar ou guardar a cópia.')}
@@ -3837,7 +4124,13 @@ async function bkDecrypt(password){
   try{
     if(!xBkPending)throw new Error('Seleciona novamente o ficheiro da cópia.');
     const key=await bkKey(password,bkUnbase64(xBkPending.salt));
-    const data=await crypto.subtle.decrypt({name:'AES-GCM',iv:bkUnbase64(xBkPending.iv),additionalData:new TextEncoder().encode(BK_AAD)},key,bkUnbase64(xBkPending.data));
+    const aad=xBkPending.v===3?BK_AAD_V3:BK_AAD;
+    let data=new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:bkUnbase64(xBkPending.iv),additionalData:new TextEncoder().encode(aad)},key,bkUnbase64(xBkPending.data)));
+    if(xBkPending.compression==='gzip'){
+      if(typeof DecompressionStream!=='function')throw new Error('Este navegador não consegue descomprimir esta cópia. Usa um navegador atualizado.');
+      const stream=new Blob([data]).stream().pipeThrough(new DecompressionStream('gzip'));
+      data=new Uint8Array(await new Response(stream).arrayBuffer());
+    }
     let backup;
     try{backup=JSON.parse(new TextDecoder().decode(data))}catch(e){throw new Error('O conteúdo da cópia não é válido.')}
     xBk=bkValidate(backup);xBkPending=null;bkOfferRestore(true);
@@ -3877,15 +4170,18 @@ function xAct(a,d){
       bkDecrypt(passphrase);break;
     }
     case 'x_bkmerge':{
-      try{bkMerge()}catch(e){toast(e&&e.message?e.message:'Não foi possível juntar a cópia.')}
+      bkMerge().catch(e=>toast(e&&e.message?e.message:'Não foi possível juntar a cópia.'));
       break;
     }
     case 'x_bkok':{
       if(!xBk)break;
-      lsSet(LS+'-state',xBk.state);lsSet(LS+'-sales',xBk.sales);lsSet(LS+'-shifts',xBk.shifts);lsSet(LS+'-days',xBk.days);
-      lsSet(SLS,normStk(xBk.stk));lsSet(SLS+'-movs',Array.isArray(xBk.smovs)?xBk.smovs:[]);
-      xBk=null;
-      location.reload();break;
+      const backup=xBk;
+      archiveReplaceSales(backup.sales).then(()=>{
+        lsSet(LS+'-state',backup.state);lsSet(LS+'-sales',backup.sales.slice().sort((a,b)=>b.t-a.t).slice(0,3000));lsSet(LS+'-shifts',backup.shifts.slice(0,400));lsSet(LS+'-days',backup.days.slice(0,400));
+        lsSet(LS+'-sales-archive-v1',true);lsSet(SLS,normStk(backup.stk));lsSet(SLS+'-movs',Array.isArray(backup.smovs)?backup.smovs.slice(0,500):[]);
+        xBk=null;location.reload();
+      }).catch(error=>toast(error&&error.message?error.message:'Não foi possível restaurar o histórico de vendas.'));
+      break;
     }
   }
 }

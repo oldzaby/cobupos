@@ -61,6 +61,8 @@ Usa apenas uma rede Wi‑Fi de confiança: a ligação local não usa HTTPS. Em 
 Com a sincronização cloud configurada, cada aparelho pode usar o endereço do GitHub Pages e sincronizar pela internet, sem estar na mesma rede Wi‑Fi. No ecrã de entrada, escolhe **Ligar à conta cloud** e inicia sessão com a conta cloud do dono. Depois, cada pessoa continua a usar o seu PIN COBU local.
 - A primeira ligação envia os dados locais para a cloud se ainda não existir um estado cloud; se já existir, o app carrega-o e junta vendas e fechos locais compatíveis.
 - As alterações ficam guardadas no aparelho e sincronizam automaticamente enquanto houver internet. Se a rede falhar, o app continua localmente e tenta sincronizar de novo.
+- O histórico integral das vendas fica no arquivo local e numa tabela cloud separada, com pesquisa em **Relatórios → Histórico de vendas** por dia de faturação e mesa. Antes de atualizar a PWA, executa o ficheiro `supabase/sales-history.sql` no SQL Editor do projeto Supabase. A tabela usa RLS para que cada conta só aceda às próprias vendas. Com internet, a pesquisa inclui vendas arquivadas noutros aparelhos; sem internet, mostra o arquivo disponível neste aparelho.
+- Na primeira execução desta versão, a app migra para o arquivo as vendas que ainda existem neste aparelho e envia-as para a cloud quando a ligação estiver ativa. Vendas já removidas pelo limite antigo de 3.000 registos não podem ser recuperadas por esta migração. A sincronização pelo executável Windows ainda não foi atualizada para este arquivo; até essa atualização, o histórico completo fica disponível na PWA ligada à cloud.
 - Usa cópias de segurança cifradas regularmente. Se dois aparelhos alterarem o mesmo dado ao mesmo tempo, o app assinala conflitos e mantém a versão cloud para os campos em conflito.
 - Se esqueceres a palavra-passe cloud mas ainda tiveres sessão aberta, usa **Definições → Sincronização pela internet → Alterar palavra-passe cloud**; não precisa de enviar e-mail e mantém a sessão do aparelho. Sem sessão, escolhe **Esqueci-me da palavra-passe** no ecrã de ligação. No Supabase, em **Authentication → URL Configuration**, configura **Site URL** como `https://oldzaby.github.io/cobupos/` e inclui esse endereço em **Redirect URLs**. O link recebido por e-mail regressa à app para definires uma nova palavra-passe.
 - Não partilhes chaves `service_role` ou `secret` no app. A chave Publishable/anon é pública; a segurança depende da autenticação e das políticas RLS da base de dados.
@@ -97,13 +99,13 @@ Sem o executável-servidor ou quando os aparelhos não conseguem comunicar pela 
 - **Primeira utilização:** cria o dono e, no primeiro login, configura a empresa antes de começar a usar as mesas.
 - **Sincronização cloud:** sessão Supabase do dono, sincronização pela internet e acesso protegido por RLS; os PINs COBU da equipa continuam locais.
 - O dia de faturação mantém-se após a meia-noite e a app bloqueia novas vendas a partir das 07:00 até ao fecho do dia anterior.
-- Ao mudar de versão, muda o número em `sw.js` (agora `v24`).
+- Ao mudar de versão, muda o número em `sw.js` (agora `v25`).
 
 ## Limites a conhecer
 - O executável para Windows pode servir como servidor local e sincronizar aparelhos na mesma rede Wi‑Fi. Sem o executável-servidor, usa **Juntar dados** para transferir vendas e fechos manualmente.
-- Guarda as últimas 3000 vendas neste aparelho. O estoque só é fiável com contagens regulares.
+- A lista operacional mantém as últimas 3000 vendas; o arquivo local em IndexedDB conserva o histórico completo criado ou migrado neste aparelho. O estoque só é fiável com contagens regulares.
 - As fontes vêm da Google e ficam em cache depois do primeiro uso online; sem elas usa-se uma fonte do sistema.
 - Play Store tem taxa única da Google e App Store taxa anual da Apple; não são precisas para usar a app.
 
 ## Atualizar a app
-Substitui `index.html` e `sw.js` no alojamento e aumenta o número em `sw.js` (por exemplo, `v23` → `v24`). A app atualiza na abertura seguinte com internet; os dados não se perdem.
+Substitui `index.html` e `sw.js` no alojamento e aumenta o número em `sw.js` (por exemplo, `v24` → `v25`). A app atualiza na abertura seguinte com internet; os dados não se perdem.
