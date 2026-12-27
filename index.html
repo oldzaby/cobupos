@@ -2758,9 +2758,41 @@ function vOrder(){
   return h;
 }
 function sumShift(sid){
-  const r={cash:0,tpa:0,transf:0,express:0,total:0,n:0};
-  sales.filter(s=>s.shiftId===sid).forEach(s=>{salePayments(s).forEach(p=>{r[p.method]=(r[p.method]||0)+(Number(p.amount)||0)});r.total+=s.total;r.n++});
+  const r={cash:0,tpa:0,transf:0,express:0,total:0,n:0,beverages:0,kitchen:0,delivery:0};
+  const ss=sales.filter(s=>s.shiftId===sid),breakdown=shiftSalesBreakdown(ss);
+  ss.forEach(s=>{salePayments(s).forEach(p=>{r[p.method]=(r[p.method]||0)+(Number(p.amount)||0)});r.total+=s.total;r.n++});
+  r.beverages=breakdown.beverages;r.kitchen=breakdown.kitchen;r.delivery=breakdown.delivery;
   return r;
+}
+function shiftSalesBreakdown(ss){
+  const out={beverages:0,kitchen:0,delivery:0},byId={},byName={};
+  state.menu.forEach(m=>{byId[m.id]=m;byName[m.name]=m});
+  ss.forEach(s=>{
+    const total=Number(s.total)||0;
+    if(/delivery|entrega/i.test(String(s.label||s.table||''))){out.delivery+=total;return}
+    let subtotal=0,beverageSubtotal=0;
+    (s.lines||[]).forEach(l=>{
+      if(l.items&&l.orig){
+        const factor=Number(l.price)/Number(l.orig);
+        l.items.forEach(it=>{
+          const amount=(Number(it.price)||0)*(Number(it.qty)||0)*(Number(l.qty)||0)*(isFinite(factor)?factor:0);
+          subtotal+=amount;
+          const m=byId[it.id]||byName[it.name];
+          if(m&&kc(m.cat)==='k5')beverageSubtotal+=amount;
+        });
+      }else{
+        const amount=(Number(l.price)||0)*(Number(l.qty)||0);
+        subtotal+=amount;
+        const m=byId[l.mid]||byName[l.name];
+        if(m&&kc(m.cat)==='k5')beverageSubtotal+=amount;
+      }
+    });
+    const saleSubtotal=Number(s.sub)||subtotal;
+    const share=saleSubtotal>0?Math.max(0,Math.min(1,beverageSubtotal/saleSubtotal)):0;
+    const beverages=Math.round(total*share);
+    out.beverages+=beverages;out.kitchen+=total-beverages;
+  });
+  return out;
 }
 function vCash(){
   const sh=state.shift,today=businessDay();
@@ -2780,7 +2812,7 @@ function vCash(){
     const s=sumShift(sh.id),et=expTot(sh),exp=sh.fundo+s.cash-et,open=openTables();
     h+=`<div class="card"><h3>Turno ${sh.n} · aberto às ${hhmm(sh.start)}</h3><div class="kv">
     <div><span>Vendas</span><b>${s.n}</b></div><div><span>Dinheiro</span><b>${kz(s.cash)}</b></div><div><span>TPA / Multicaixa</span><b>${kz(s.tpa)}</b></div><div><span>Transferência (TRF)</span><b>${kz(s.transf)}</b></div><div><span>Multicaixa Express</span><b>${kz(s.express)}</b></div>
-    <div class="big"><span>Total do turno</span><b>${kz(s.total)}</b></div></div></div>
+    <div class="big"><span>Total do turno</span><b>${kz(s.total)}</b></div><div><span>Caixa Bebidas</span><b>${kz(s.beverages)}</b></div><div><span>Caixa Cozinha</span><b>${kz(s.kitchen)}</b></div><div><span>Delivery</span><b>${kz(s.delivery)}</b></div></div></div>
     <div class="card"><h3>Despesas do turno</h3>${(sh.exp||[]).length?'<div class="kv">'+(sh.exp||[]).map(e=>`<div class="xrow"><span>${hhmm(e.t)} · ${esc(e.desc)}</span><b>${kz(e.amount)}</b><button class="btn sm danger" data-a="xdel" data-id="${e.id}">Remover</button></div>`).join('')+'</div>':'<p class="sub" style="margin:0">Dinheiro que sai da gaveta durante o turno, como gelo, gás ou compras. Entra no cálculo do fecho.</p>'}<div class="row"><div class="field grow" style="min-width:150px"><label for="x-desc">Descrição</label><input class="in txt" id="x-desc" maxlength="40" autocomplete="off" placeholder="Ex.: gelo"></div><div class="field" style="width:130px"><label for="x-val">Valor (Kz)</label><input class="in" id="x-val" data-i="xval" inputmode="numeric" placeholder="0"></div><button class="btn" data-a="xadd" style="align-self:end">Registar</button></div></div>
     <div class="card"><h3>Fecho de caixa</h3><div class="kv"><div><span>Fundo de caixa</span><b>${kz(sh.fundo)}</b></div><div><span>+ Vendas em dinheiro</span><b>${kz(s.cash)}</b></div><div><span>− Despesas pagas</span><b>${kz(et)}</b></div><div class="big"><span>Dinheiro esperado</span><b>${kz(exp)}</b></div></div>
     <div class="field"><label for="counted">Dinheiro contado (Kz)</label><input class="in" id="counted" data-i="counted" inputmode="numeric" placeholder="0" value="${esc(ui.counted)}"></div>
@@ -2798,7 +2830,7 @@ function vCash(){
     const latestClosed=days.reduce((latest,d)=>d.day>latest?d.day:latest,'');
     h+='<h3>Dias fechados</h3><div class="tablewrap"><table><thead><tr><th>Data</th><th>Vendas</th><th class="r">Dif. de caixa</th><th class="r">Total</th><th>Documento</th></tr></thead><tbody>'+days.slice(0,14).map(d=>{
       const canReopen=d.day===latestClosed&&businessDay()===nextDay(d.day)&&new Date().getHours()<7&&!state.shift&&!openTables().length&&!sales.some(s=>saleDay(s)===businessDay());
-      return `<tr><td class="num">${dmy(d.day+'T12:00:00')}</td><td>${d.count}</td><td class="r num" style="color:${d.diff===0?'var(--ok)':'var(--bad)'}">${sg(d.diff)}</td><td class="r num">${kz(d.total)}</td><td><button class="btn sm" data-a="x_printDay" data-day="${esc(d.day)}">Imprimir</button><button class="btn sm" data-a="x_saveDay" data-day="${esc(d.day)}">Guardar</button>${canReopen?`<button class="btn sm" data-a="reopenDay" data-day="${esc(d.day)}">Reabrir</button>`:''}</td></tr>`;
+      return `<tr><td class="num">${dmy(d.day+'T12:00:00')}</td><td>${d.count}</td><td class="r num" style="color:${d.diff===0?'var(--ok)':'var(--bad)'}">${sg(d.diff)}</td><td class="r num">${kz(d.total)}</td><td><button class="btn sm" data-a="x_viewDay" data-day="${esc(d.day)}">Abrir</button><button class="btn sm" data-a="x_printDay" data-day="${esc(d.day)}">Imprimir</button><button class="btn sm" data-a="x_saveDay" data-day="${esc(d.day)}">Guardar</button>${canReopen?`<button class="btn sm" data-a="reopenDay" data-day="${esc(d.day)}">Reabrir</button>`:''}</td></tr>`;
     }).join('')+'</tbody></table></div>';
   }
   h+='<h3>Últimas vendas</h3>';
@@ -3135,9 +3167,10 @@ function saveDay(day){
 }
 function printShiftBody(c){
   const ss=sales.filter(s=>s.shiftId===c.shiftId),expenseRows=(c.expenses||[]).map(e=>`<tr><td>${esc(e.desc)}</td><td class="print-number">${kz(e.amount)}</td></tr>`).join('');
+  const breakdown=typeof c.beverages==='number'&&typeof c.kitchen==='number'&&typeof c.delivery==='number'?c:shiftSalesBreakdown(ss);
   const saleRows=ss.map(s=>`<tr><td>${esc(hhmm(s.t))}</td><td>${esc(s.label)}</td><td>${esc(salePaymentLabel(s))}</td><td class="print-number">${kz(s.total)}</td></tr>`).join('');
   return `<div class="print-meta"><div><b>FECHO DE CAIXA · TURNO ${esc(c.n)}</b></div><div><b>Data:</b> ${esc(dmy(c.day+'T12:00:00'))}</div><div><b>Abertura:</b> ${esc(hhmm(c.openedAt))}</div><div><b>Fechado:</b> ${esc(hhmm(c.t))}</div><div><b>Vendas:</b> ${esc(c.count)}</div></div>
-  <div class="print-totals"><div><span>Fundo de caixa</span><b>${kz(c.fundo||0)}</b></div><div><span>Vendas em dinheiro</span><b>${kz(c.cash||0)}</b></div><div><span>TPA / Multicaixa</span><b>${kz(c.tpa||0)}</b></div><div><span>Transferência (TRF)</span><b>${kz(c.transf||0)}</b></div><div><span>Multicaixa Express</span><b>${kz(c.express||0)}</b></div><div><span>Despesas pagas</span><b>−${kz(c.exp||0)}</b></div><div><span>Dinheiro esperado</span><b>${kz(c.expected||0)}</b></div><div><span>Dinheiro contado</span><b>${kz(c.counted||0)}</b></div><div class="print-total"><span>Diferença</span><b>${kz(c.diff||0)}</b></div></div>
+  <div class="print-totals"><div class="print-total"><span>Total do turno</span><b>${kz(c.total||0)}</b></div><div><span>Caixa Bebidas</span><b>${kz(breakdown.beverages||0)}</b></div><div><span>Caixa Cozinha</span><b>${kz(breakdown.kitchen||0)}</b></div><div><span>Delivery</span><b>${kz(breakdown.delivery||0)}</b></div><div><span>Fundo de caixa</span><b>${kz(c.fundo||0)}</b></div><div><span>Vendas em dinheiro</span><b>${kz(c.cash||0)}</b></div><div><span>TPA / Multicaixa</span><b>${kz(c.tpa||0)}</b></div><div><span>Transferência (TRF)</span><b>${kz(c.transf||0)}</b></div><div><span>Multicaixa Express</span><b>${kz(c.express||0)}</b></div><div><span>Despesas pagas</span><b>−${kz(c.exp||0)}</b></div><div><span>Dinheiro esperado</span><b>${kz(c.expected||0)}</b></div><div><span>Dinheiro contado</span><b>${kz(c.counted||0)}</b></div><div class="print-total"><span>Diferença</span><b>${kz(c.diff||0)}</b></div></div>
   ${expenseRows?`<h2>Despesas</h2><table><thead><tr><th>Descrição</th><th class="print-number">Valor</th></tr></thead><tbody>${expenseRows}</tbody></table>`:''}
   ${ss.length?`<h2>Vendas do turno</h2><table><thead><tr><th>Hora</th><th>Local</th><th>Pagamento</th><th class="print-number">Total</th></tr></thead><tbody>${saleRows}</tbody></table>`:''}${companyDisclaimer()}`;
 }
@@ -3180,7 +3213,7 @@ function updateCounted(){
 }
 function sheetCloseShift(){
   const sh=state.shift,s=sumShift(sh.id),exp=sh.fundo+s.cash-expTot(sh),counted=Number(ui.counted)||0,diff=counted-exp;
-  openSheet(`<h3>Fechar turno ${sh.n}?</h3><div class="kv"><div><span>Total do turno</span><b>${kz(s.total)}</b></div><div><span>Dinheiro esperado</span><b>${kz(exp)}</b></div><div><span>Dinheiro contado</span><b>${kz(counted)}</b></div><div class="big"><span>Diferença</span><b style="color:${diff===0?'var(--ok)':'var(--bad)'}">${diff>0?'+':diff<0?'−':''}${kz(Math.abs(diff))}</b></div></div>
+  openSheet(`<h3>Fechar turno ${sh.n}?</h3><div class="kv"><div><span>Total do turno</span><b>${kz(s.total)}</b></div><div><span>Caixa Bebidas</span><b>${kz(s.beverages)}</b></div><div><span>Caixa Cozinha</span><b>${kz(s.kitchen)}</b></div><div><span>Delivery</span><b>${kz(s.delivery)}</b></div><div><span>Dinheiro esperado</span><b>${kz(exp)}</b></div><div><span>Dinheiro contado</span><b>${kz(counted)}</b></div><div class="big"><span>Diferença</span><b style="color:${diff===0?'var(--ok)':'var(--bad)'}">${diff>0?'+':diff<0?'−':''}${kz(Math.abs(diff))}</b></div></div>
   <div class="acts"><button class="btn" data-a="closeSheet">Voltar</button><button class="btn dark" data-a="closeShiftOk">Fechar turno</button></div>`);
 }
 function dayReport(day,sourceSales,sourceShifts){
@@ -3407,7 +3440,7 @@ function act(a,d){
     case 'closeShift':sheetCloseShift();break;
     case 'closeShiftOk':{
       const sh=state.shift,s=sumShift(sh.id),exp=sh.fundo+s.cash-expTot(sh),counted=Number(ui.counted)||0,now=Date.now();
-      addShiftClose({id:'c'+now+'-'+DEVICE_ID,t:now,day:validDayKey(sh.day)?sh.day:businessDay(),shiftId:sh.id,n:sh.n,openedAt:sh.start,fundo:sh.fundo,count:s.n,total:s.total,cash:s.cash,tpa:s.tpa,transf:s.transf,express:s.express,expected:exp,exp:expTot(sh),expenses:(sh.exp||[]).map(e=>({desc:e.desc,amount:e.amount})),counted:counted,diff:counted-exp});
+      addShiftClose({id:'c'+now+'-'+DEVICE_ID,t:now,day:validDayKey(sh.day)?sh.day:businessDay(),shiftId:sh.id,n:sh.n,openedAt:sh.start,fundo:sh.fundo,count:s.n,total:s.total,beverages:s.beverages,kitchen:s.kitchen,delivery:s.delivery,cash:s.cash,tpa:s.tpa,transf:s.transf,express:s.express,expected:exp,exp:expTot(sh),expenses:(sh.exp||[]).map(e=>({desc:e.desc,amount:e.amount})),counted:counted,diff:counted-exp});
       state.shift=null;ui.counted='';save();closeSheet();render();toast('Turno fechado');break;
     }
     case 'dayReport':sheetDay('view');break;
@@ -3983,7 +4016,7 @@ async function bkKey(password,salt){
   const material=await crypto.subtle.importKey('raw',new TextEncoder().encode(password),'PBKDF2',false,['deriveKey']);
   return crypto.subtle.deriveKey({name:'PBKDF2',salt:salt,iterations:BK_ITERATIONS,hash:'SHA-256'},material,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
 }
-async function bkEncrypt(plain,password){
+async function bkEncrypt(plain,password,protection){
   if(!window.crypto||!crypto.subtle)throw new Error('Cifragem indisponível neste navegador.');
   const salt=crypto.getRandomValues(new Uint8Array(16)),iv=crypto.getRandomValues(new Uint8Array(12)),key=await bkKey(password,salt);
   let bytes=new TextEncoder().encode(plain),compression='';
@@ -3994,10 +4027,10 @@ async function bkEncrypt(plain,password){
   }
   const version=compression?3:2,aad=version===3?BK_AAD_V3:BK_AAD;
   const data=await crypto.subtle.encrypt({name:'AES-GCM',iv:iv,additionalData:new TextEncoder().encode(aad)},key,bytes);
-  return JSON.stringify({format:BK_FORMAT,v:version,kdf:'PBKDF2-SHA-256',iterations:BK_ITERATIONS,cipher:'AES-256-GCM',compression:compression||undefined,salt:bkBase64(salt),iv:bkBase64(iv),data:bkBase64(new Uint8Array(data))});
+  return JSON.stringify({format:BK_FORMAT,v:version,kdf:'PBKDF2-SHA-256',iterations:BK_ITERATIONS,cipher:'AES-256-GCM',protection:protection||undefined,compression:compression||undefined,salt:bkBase64(salt),iv:bkBase64(iv),data:bkBase64(new Uint8Array(data))});
 }
 function bkValidEnvelope(o){
-  if(!o||o.format!==BK_FORMAT||(o.v!==2&&o.v!==3)||o.kdf!=='PBKDF2-SHA-256'||o.iterations!==BK_ITERATIONS||o.cipher!=='AES-256-GCM'||(o.v===2&&o.compression!==undefined)||(o.v===3&&o.compression!=='gzip')||typeof o.salt!=='string'||typeof o.iv!=='string'||typeof o.data!=='string')return false;
+  if(!o||o.format!==BK_FORMAT||(o.v!==2&&o.v!==3)||o.kdf!=='PBKDF2-SHA-256'||o.iterations!==BK_ITERATIONS||o.cipher!=='AES-256-GCM'||(o.protection!==undefined&&o.protection!=='developer-owner')||(o.v===2&&o.compression!==undefined)||(o.v===3&&o.compression!=='gzip')||typeof o.salt!=='string'||typeof o.iv!=='string'||typeof o.data!=='string')return false;
   try{return bkUnbase64(o.salt).length===16&&bkUnbase64(o.iv).length===12&&bkUnbase64(o.data).length>=16}catch(e){return false}
 }
 function bkValidate(o){
@@ -4098,11 +4131,16 @@ async function bkMerge(){
 }
 function bkPasswordSheet(mode){
   const exporting=mode==='export';
-  openSheet(`<h3>${exporting?'Guardar cópia cifrada':'Restaurar cópia cifrada'}</h3><p class="sub" style="margin:0">${exporting?'Cria uma palavra-passe com pelo menos 8 caracteres. Vais precisar dela para restaurar a cópia; não é possível recuperá-la.':'Introduz a palavra-passe usada quando esta cópia foi criada.'}</p>
-  <div class="field"><label for="bk-pass">Palavra-passe</label><input class="in txt" id="bk-pass" type="password" autocomplete="${exporting?'new-password':'current-password'}"></div>
-  ${exporting?'<div class="field"><label for="bk-pass2">Repete a palavra-passe</label><input class="in txt" id="bk-pass2" type="password" autocomplete="new-password"></div>':''}
+  openSheet(`<h3>${exporting?'Guardar cópia cifrada':'Restaurar cópia cifrada'}</h3><p class="sub" style="margin:0">${exporting?'As cópias exigem duas palavras-passe mestras: uma do programador e outra do dono. Ambas devem ter pelo menos 8 caracteres e são necessárias para restaurar a cópia.':'Introduz as duas palavras-passe mestras usadas quando esta cópia foi criada.'}</p>
+  <div class="field"><label for="bk-dev-pass">Palavra-passe mestra do programador</label><input class="in txt" id="bk-dev-pass" type="password" autocomplete="${exporting?'new-password':'current-password'}"></div>
+  ${exporting?'<div class="field"><label for="bk-dev-pass2">Repete a palavra-passe do programador</label><input class="in txt" id="bk-dev-pass2" type="password" autocomplete="new-password"></div>':''}
+  <div class="field"><label for="bk-owner-pass">Palavra-passe mestra do dono</label><input class="in txt" id="bk-owner-pass" type="password" autocomplete="${exporting?'new-password':'current-password'}"></div>
+  ${exporting?'<div class="field"><label for="bk-owner-pass2">Repete a palavra-passe do dono</label><input class="in txt" id="bk-owner-pass2" type="password" autocomplete="new-password"></div>':''}
   <div class="err" id="bk-err" role="alert"></div><div class="acts"><button class="btn" data-a="closeSheet">Cancelar</button><button class="btn primary" data-a="${exporting?'x_bkexportok':'x_bkdecrypt'}">${exporting?'Guardar cópia':'Restaurar cópia'}</button></div>`);
-  const input=$('#bk-pass');if(input)input.focus();
+  const input=$('#bk-dev-pass');if(input)input.focus();
+}
+function bkMasterPassword(developerPassword,ownerPassword){
+  return 'developer:'+developerPassword+'\nowner:'+ownerPassword;
 }
 function bkError(message){const el=$('#bk-err');if(el)el.textContent=message;else toast(message)}
 async function bkExport(password){
@@ -4115,17 +4153,29 @@ async function bkExport(password){
       remoteSales.forEach(s=>{if(s&&s.id)allSales.set(s.id,s)});
       await archiveMergeSales(remoteSales,cloud.ownerId);
     }
-    const data=await bkEncrypt(JSON.stringify({app:'costas-pos',v:1,t:Date.now(),deviceId:DEVICE_ID,state:state,sales:Array.from(allSales.values()).sort((a,b)=>b.t-a.t),shifts:shifts,days:days,stk:stk,smovs:smovs}),password);
+    const data=await bkEncrypt(JSON.stringify({app:'costas-pos',v:1,t:Date.now(),deviceId:DEVICE_ID,state:state,sales:Array.from(allSales.values()).sort((a,b)=>b.t-a.t),shifts:shifts,days:days,stk:stk,smovs:smovs}),password,'developer-owner');
     await saveFileLocal({filename:'costas-pos-copia-'+dayOf(Date.now())+'.json',data:data});
     lsSet(LS+'-lastbk',Date.now());closeSheet();render();toast('Cópia cifrada guardada');
   }catch(e){if(!e||e.code!=='declined')bkError(e&&e.message?e.message:'Não foi possível cifrar ou guardar a cópia.')}
 }
-async function bkDecrypt(password){
+async function bkDecrypt(developerPassword,ownerPassword){
   try{
     if(!xBkPending)throw new Error('Seleciona novamente o ficheiro da cópia.');
-    const key=await bkKey(password,bkUnbase64(xBkPending.salt));
-    const aad=xBkPending.v===3?BK_AAD_V3:BK_AAD;
-    let data=new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:bkUnbase64(xBkPending.iv),additionalData:new TextEncoder().encode(aad)},key,bkUnbase64(xBkPending.data)));
+    const candidates=xBkPending.protection==='developer-owner'
+      ?[bkMasterPassword(developerPassword,ownerPassword)]
+      :[developerPassword,ownerPassword,bkMasterPassword(developerPassword,ownerPassword)];
+    let data=null;
+    for(const password of candidates){
+      try{
+        const key=await bkKey(password,bkUnbase64(xBkPending.salt));
+        const aad=xBkPending.v===3?BK_AAD_V3:BK_AAD;
+        data=new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:bkUnbase64(xBkPending.iv),additionalData:new TextEncoder().encode(aad)},key,bkUnbase64(xBkPending.data)));
+        break;
+      }catch(e){
+        if(e&&e.name!=='OperationError')throw e;
+      }
+    }
+    if(!data)throw new Error('Palavra-passe incorreta ou ficheiro danificado.');
     if(xBkPending.compression==='gzip'){
       if(typeof DecompressionStream!=='function')throw new Error('Este navegador não consegue descomprimir esta cópia. Usa um navegador atualizado.');
       const stream=new Blob([data]).stream().pipeThrough(new DecompressionStream('gzip'));
@@ -4145,6 +4195,7 @@ function xAct(a,d){
     case 'x_export':sheetExport();break;
     case 'x_printReceipt':printSale(d.id);break;
     case 'x_saveReceipt':printSaleToFolder(d.id);break;
+    case 'x_viewDay':sheetDay('view',d.day);break;
     case 'x_printDay':printDay(d.day);break;
     case 'x_saveDay':saveDay(d.day);break;
     case 'x_printShift':printShift(d.id);break;
@@ -4158,16 +4209,17 @@ function xAct(a,d){
     }
     case 'x_bkexport':bkPasswordSheet('export');break;
     case 'x_bkexportok':{
-      const passphrase=$('#bk-pass').value,password2=$('#bk-pass2').value;
-      if(Array.from(passphrase).length<8){bkError('A palavra-passe tem de ter pelo menos 8 caracteres.');break}
-      if(passphrase!==password2){bkError('As palavras-passe não coincidem.');break}
-      bkExport(passphrase);break;
+      const developer=$('#bk-dev-pass').value,developer2=$('#bk-dev-pass2').value,owner=$('#bk-owner-pass').value,owner2=$('#bk-owner-pass2').value;
+      if(Array.from(developer).length<8||Array.from(owner).length<8){bkError('Cada palavra-passe mestra tem de ter pelo menos 8 caracteres.');break}
+      if(developer!==developer2){bkError('As palavras-passe mestras do programador não coincidem.');break}
+      if(owner!==owner2){bkError('As palavras-passe mestras do dono não coincidem.');break}
+      bkExport(bkMasterPassword(developer,owner));break;
     }
     case 'x_bkimport':case 'x_bkmergeimport':{xBk=null;xBkPending=null;const f=$('#bk-file');if(f)f.click();break}
     case 'x_bkdecrypt':{
-      const passphrase=$('#bk-pass').value;
-      if(Array.from(passphrase).length<8){bkError('A palavra-passe tem de ter pelo menos 8 caracteres.');break}
-      bkDecrypt(passphrase);break;
+      const developer=$('#bk-dev-pass').value,owner=$('#bk-owner-pass').value;
+      if(Array.from(developer).length<8||Array.from(owner).length<8){bkError('Introduz as duas palavras-passe mestras com pelo menos 8 caracteres.');break}
+      bkDecrypt(developer,owner);break;
     }
     case 'x_bkmerge':{
       bkMerge().catch(e=>toast(e&&e.message?e.message:'Não foi possível juntar a cópia.'));
